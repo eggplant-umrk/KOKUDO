@@ -599,22 +599,23 @@ class RouteRepository {
   /// （currentDistanceKm）に加算する。合計が路線の総距離に達した場合は
   /// isCompleted / completedAt を更新する。
   ///
-  /// 戻り値: この呼び出しで新たに完走した（未完走→完走に変わった）場合はtrue。
-  /// 完走演出（エフェクト表示）を出すべきかどうかの判定に使う。
-  Future<bool> recordRun({
+  /// 戻り値: 新たに完走したかどうかと、完走時に総距離を超えて余った距離を含む [RunRecordResult]。
+  Future<RunRecordResult> recordRun({
     required String routeId,
     required double distanceKm,
     required int durationSeconds,
     required int caloriesBurned,
   }) async {
+    final now = DateTime.now();
+    final logId = 'log_${now.microsecondsSinceEpoch}';
     await addRunLog(RunLog(
-      logId: 'log_${DateTime.now().microsecondsSinceEpoch}',
+      logId: logId,
       userId: userId,
       routeId: routeId,
       distanceKm: distanceKm,
       durationSeconds: durationSeconds,
       caloriesBurned: caloriesBurned.toDouble(),
-      recordedAt: DateTime.now(),
+      recordedAt: now,
     ));
 
     final route = await getRoute(routeId);
@@ -622,21 +623,78 @@ class RouteRepository {
     final wasCompleted = existing?.isCompleted ?? false;
     final newDistance = (existing?.currentDistanceKm ?? 0) + distanceKm;
     final isCompleted = route != null && newDistance >= route.totalDistanceKm;
+    final justCompleted = isCompleted && !wasCompleted;
+    final overflowKm = (justCompleted && newDistance > route.totalDistanceKm)
+        ? newDistance - route.totalDistanceKm
+        : 0.0;
 
     await saveProgress(UserRouteProgress(
       userId: userId,
       routeId: routeId,
       currentDistanceKm: isCompleted ? route.totalDistanceKm : newDistance,
-      targetEndDate: existing?.targetEndDate ?? DateTime.now().add(const Duration(days: 90)),
+      targetEndDate: existing?.targetEndDate ?? now.add(const Duration(days: 90)),
       runsPerWeekGoal: existing?.runsPerWeekGoal,
       isCompleted: isCompleted,
-      startedAt: existing?.startedAt ?? DateTime.now(),
-      completedAt: isCompleted ? DateTime.now() : existing?.completedAt,
+      startedAt: existing?.startedAt ?? now,
+      completedAt: isCompleted ? now : existing?.completedAt,
       clearedCheckpoints: existing?.clearedCheckpoints ?? const [],
-      updatedAt: DateTime.now(),
+      updatedAt: now,
     ));
 
-    return isCompleted && !wasCompleted;
+    return RunRecordResult(
+      justCompleted: justCompleted,
+      overflowKm: overflowKm,
+      logId: logId,
+    );
+  }
+
+  /// 完走時に余った距離([remainingKm])を別の国道([targetRouteId])へ引き継ぐ。
+  ///
+  /// 元の走行記録([sourceLogId])から[remainingKm]分を差し引いて按分し、
+  /// 引き継ぎ先の国道に新しい[RunLog]を作成して進捗に加算したうえで、
+  /// [targetRouteId]を次の挑戦路線としてアクティブにする。
+  Future<RunRecordResult> carryOverRemainingDistance({
+    required String sourceLogId,
+    required String targetRouteId,
+    required double remainingKm,
+  }) async {
+    final db = await _db;
+    final rows = await db.query('run_logs', where: 'log_id = ?', whereArgs: [sourceLogId], limit: 1);
+
+    var carryDuration = 0;
+    var carryCalories = (remainingKm * 62).round();
+
+    if (rows.isNotEmpty) {
+      final sourceLog = RunLog.fromMap(rows.first);
+      final originalKm = sourceLog.distanceKm;
+      final usedKm = (originalKm - remainingKm) > 0 ? (originalKm - remainingKm) : 0.0;
+      final ratio = originalKm > 0 ? (usedKm / originalKm).clamp(0.0, 1.0) : 1.0;
+      final usedDuration = (sourceLog.durationSeconds * ratio).round();
+      final originalCalories = sourceLog.caloriesBurned ?? (originalKm * 62);
+      final usedCalories = originalCalories * ratio;
+
+      carryDuration = sourceLog.durationSeconds - usedDuration;
+      carryCalories = (originalCalories - usedCalories).round();
+
+      await db.update(
+        'run_logs',
+        {
+          'distance_km': usedKm,
+          'duration_seconds': usedDuration,
+          'calories_burned': usedCalories,
+        },
+        where: 'log_id = ?',
+        whereArgs: [sourceLogId],
+      );
+    }
+
+    await setActiveRoute(targetRouteId);
+    return recordRun(
+      routeId: targetRouteId,
+      distanceKm: remainingKm,
+      durationSeconds: carryDuration,
+      caloriesBurned: carryCalories,
+    );
   }
 
   /// 完走ナビ（目標期日・週間ペース）の変更を保存する。
@@ -659,4 +717,27 @@ class RouteRepository {
       updatedAt: DateTime.now(),
     ));
   }
+}
+
+/// [RouteRepository.recordRun] および [RouteRepository.carryOverRemainingDistance] の結果。
+class RunRecordResult {
+  /// この記録で対象路線を新たに完走したか（未完走→完走）。
+  final bool justCompleted;
+
+  /// 完走時に路線の総距離を超えて余った距離（km）。余りがなければ 0.0。
+  final double overflowKm;
+
+  /// 今回作成された走行記録の ID。余剰距離の引き継ぎ時に元ログを調整するため使う。
+  final String logId;
+
+  const RunRecordResult({
+    required this.justCompleted,
+    required this.overflowKm,
+    required this.logId,
+  });
+
+  /// 引き継ぎ先をユーザーに選択してもらう最小の余剰距離（10m = 0.01km）。
+  static const double minCarryOverKm = 0.01;
+
+  bool get hasCarryOver => justCompleted && overflowKm >= minCarryOverKm;
 }

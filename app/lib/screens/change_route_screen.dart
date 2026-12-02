@@ -27,13 +27,29 @@ class ChangeRouteScreen extends StatefulWidget {
   /// [RouteSetupGate] のため)。
   final bool firstRun;
 
-  /// [firstRun] のときに、路線を選び終えたことを親へ伝える。
+  /// [firstRun] のときに、選び終えたことを親へ伝える。
   final VoidCallback? onSelected;
 
-  const ChangeRouteScreen({super.key, this.firstRun = false, this.onSelected})
-      : assert(
+  /// null でないときは「完走時に余った距離を追加する国道を選ぶ」モードで開く。
+  /// ユーザーが国道を選ぶと、その [NationalRoute] を `Navigator.pop` の戻り値として返す。
+  final double? carryOverKm;
+
+  /// テスト用リポジトリ差し替え。通常は null（[RouteRepository.instance] を使う）。
+  final RouteRepository? repository;
+
+  const ChangeRouteScreen({
+    super.key,
+    this.firstRun = false,
+    this.onSelected,
+    this.carryOverKm,
+    this.repository,
+  })  : assert(
           !firstRun || onSelected != null,
           'firstRun のときは、選び終えたことを親へ伝える onSelected が要る',
+        ),
+        assert(
+          !(firstRun && carryOverKm != null),
+          'firstRun と carryOverKm は同時に指定できない',
         );
 
   @override
@@ -41,7 +57,7 @@ class ChangeRouteScreen extends StatefulWidget {
 }
 
 class _ChangeRouteScreenState extends State<ChangeRouteScreen> {
-  final RouteRepository _repo = RouteRepository.instance;
+  RouteRepository get _repo => widget.repository ?? RouteRepository.instance;
 
   bool _loading = true;
   bool _switching = false;
@@ -109,6 +125,38 @@ class _ChangeRouteScreenState extends State<ChangeRouteScreen> {
       return;
     }
 
+    // 完走後の余剰距離引き継ぎモード。選んだ路線を戻り値として返す。
+    final carryOverKm = widget.carryOverKm;
+    if (carryOverKm != null) {
+      final currentKm = _progressByRoute[route.routeId]?.currentDistanceKm ?? 0;
+      final hasProgress = currentKm > 0;
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: Text('${route.name}に追加しますか?'),
+          content: Text(
+            hasProgress
+                ? '現在 ${currentKm.toStringAsFixed(1)}km まで進んでいます。\n'
+                    '残りの ${carryOverKm.toStringAsFixed(2)}km を追加して、続きから挑戦します。'
+                : '0kmからスタートし、残りの ${carryOverKm.toStringAsFixed(2)}km を追加して挑戦を開始します。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('キャンセル'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('追加する', style: TextStyle(fontWeight: FontWeight.w700)),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+      Navigator.of(context).pop(route);
+      return;
+    }
+
     final currentKm = _progressByRoute[route.routeId]?.currentDistanceKm ?? 0;
     final hasProgress = currentKm > 0;
     final confirmed = await showDialog<bool>(
@@ -143,6 +191,11 @@ class _ChangeRouteScreenState extends State<ChangeRouteScreen> {
   @override
   Widget build(BuildContext context) {
     final firstRun = widget.firstRun;
+    final carryOverKm = widget.carryOverKm;
+    final titleText = carryOverKm != null
+        ? '残りの距離を追加する国道を選ぶ'
+        : (firstRun ? '挑戦する国道を選ぶ' : '挑戦する国道を変更');
+
     return PopScope(
       // 初回は国道を選ぶまで先に進めない(戻り先が無いため)。
       canPop: !firstRun,
@@ -154,9 +207,19 @@ class _ChangeRouteScreenState extends State<ChangeRouteScreen> {
           foregroundColor: AppColors.textPrimary,
           automaticallyImplyLeading: !firstRun,
           title: Text(
-            firstRun ? '挑戦する国道を選ぶ' : '挑戦する国道を変更',
+            titleText,
             style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 16),
           ),
+          actions: [
+            if (carryOverKm != null)
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text(
+                  'スキップ',
+                  style: TextStyle(fontWeight: FontWeight.w700, color: AppColors.textSecondary),
+                ),
+              ),
+          ],
         ),
         body: _loading
             ? const Center(child: CircularProgressIndicator(color: AppColors.routeSignBlue))
@@ -164,6 +227,27 @@ class _ChangeRouteScreenState extends State<ChangeRouteScreen> {
                 top: false,
                 child: Column(
                   children: [
+                    if (carryOverKm != null)
+                      Container(
+                        width: double.infinity,
+                        margin: const EdgeInsets.fromLTRB(20, 4, 20, 12),
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                        decoration: BoxDecoration(
+                          color: const Color(0x1422588E),
+                          borderRadius: BorderRadius.circular(AppColors.radiusMd),
+                          border: Border.all(color: const Color(0x3322588E)),
+                        ),
+                        child: Text(
+                          '完走後に残った ${carryOverKm.toStringAsFixed(2)} km を追加する国道を選んでください。'
+                          '選んだ国道が次の挑戦目標になります。',
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: AppColors.textPrimary,
+                            height: 1.5,
+                          ),
+                        ),
+                      ),
                     if (firstRun)
                       const Padding(
                         padding: EdgeInsets.fromLTRB(20, 0, 20, 12),

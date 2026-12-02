@@ -337,9 +337,9 @@ class _RunningScreenState extends State<RunningScreen> with SingleTickerProvider
       caloriesBurned: caloriesBurned,
     );
 
-    var justCompleted = false;
+    RunRecordResult? recordResult;
     if (routeId != null && _distanceKm > 0) {
-      justCompleted = await _repo.recordRun(
+      recordResult = await _repo.recordRun(
         routeId: routeId,
         distanceKm: _distanceKm,
         durationSeconds: durationSeconds,
@@ -348,11 +348,16 @@ class _RunningScreenState extends State<RunningScreen> with SingleTickerProvider
     }
 
     if (!mounted) return;
-    // この一本で国道を走り切ったときの演出。ホームへ戻ると計測画面は
-    // 破棄されるので、戻る前にここで出し切る。
+    // この一本で国道を走り切ったときの演出（と残距離の引き継ぎ先選択）。
+    // ホームへ戻ると計測画面は破棄されるので、戻る前にここで出し切る。
     final route = _route;
-    if (justCompleted && route != null) {
-      await showCompletionCelebration(context, route);
+    if (recordResult != null && recordResult.justCompleted && route != null) {
+      await handleRouteCompletion(
+        context: context,
+        completedRoute: route,
+        initialResult: recordResult,
+        repository: _repo,
+      );
       if (!mounted) return;
     }
     widget.onFinish(result);
