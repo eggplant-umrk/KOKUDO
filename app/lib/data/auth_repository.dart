@@ -1,13 +1,23 @@
+import 'dart:convert';
+import 'dart:math';
+
+import 'package:crypto/crypto.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:meta/meta.dart';
+import 'package:sign_in_with_apple/sign_in_with_apple.dart';
 
 import 'account_deletion.dart';
 
+/// テストで Apple ID 認証ダイアログを差し替えるための関数型。
+typedef AppleCredentialGetter = Future<AuthorizationCredentialAppleID> Function({
+  required List<AppleIDAuthorizationScopes> scopes,
+  String? nonce,
+});
+
 /// Firebase Authenticationのラッパー。
 ///
-/// 現段階ではGoogleログインの導線のみを実装する（先行準備タスク）。
-/// Firestoreとの同期処理は別タスクで対応予定。
+/// GoogleログインおよびiOS向けのAppleログインを提供する。
 ///
 /// Web版では GoogleSignIn.instance.authenticate() が使えない（Google Identity
 /// Servicesの仕様上、アプリ側が用意したボタンからのサインインは未対応で、
@@ -15,19 +25,39 @@ import 'account_deletion.dart';
 /// [authenticationEvents]・[signInWithGoogleUser] をWeb版のログイン画面から
 /// 個別に呼び出せるように公開している（PR #13レビュー指摘対応）。
 class AuthRepository {
-  AuthRepository._({FirebaseAuth? auth, GoogleSignIn? googleSignIn})
-      : _auth = auth ?? FirebaseAuth.instance,
-        _googleSignIn = googleSignIn ?? GoogleSignIn.instance;
+  AuthRepository._({
+    FirebaseAuth? auth,
+    GoogleSignIn? googleSignIn,
+    AppleCredentialGetter? appleCredentialGetter,
+  })  : _auth = auth ?? FirebaseAuth.instance,
+        _googleSignIn = googleSignIn ?? GoogleSignIn.instance,
+        _appleCredentialGetter = appleCredentialGetter ?? _defaultAppleCredentialGetter;
+
+  static Future<AuthorizationCredentialAppleID> _defaultAppleCredentialGetter({
+    required List<AppleIDAuthorizationScopes> scopes,
+    String? nonce,
+  }) {
+    return SignInWithApple.getAppleIDCredential(scopes: scopes, nonce: nonce);
+  }
 
   static AuthRepository instance = AuthRepository._();
 
   @visibleForTesting
-  factory AuthRepository.forTesting({FirebaseAuth? auth, GoogleSignIn? googleSignIn}) {
-    return AuthRepository._(auth: auth, googleSignIn: googleSignIn);
+  factory AuthRepository.forTesting({
+    FirebaseAuth? auth,
+    GoogleSignIn? googleSignIn,
+    AppleCredentialGetter? appleCredentialGetter,
+  }) {
+    return AuthRepository._(
+      auth: auth,
+      googleSignIn: googleSignIn,
+      appleCredentialGetter: appleCredentialGetter,
+    );
   }
 
   final FirebaseAuth _auth;
   final GoogleSignIn _googleSignIn;
+  final AppleCredentialGetter _appleCredentialGetter;
   bool _googleSignInInitialized = false;
 
   User? get currentUser => _auth.currentUser;
@@ -81,6 +111,81 @@ class AuthRepository {
     final idToken = googleUser.authentication.idToken;
     final credential = GoogleAuthProvider.credential(idToken: idToken);
     return _auth.signInWithCredential(credential);
+  }
+
+  /// Apple IDでサインインする（iOS向け）。
+  /// ユーザーが認証ダイアログをキャンセルした場合はnullを返す。
+  Future<UserCredential?> signInWithApple() async {
+    final appleResult = await _requestAppleCredential();
+    if (appleResult == null) return null;
+
+    final userCredential = await _auth.signInWithCredential(appleResult.oauthCredential);
+    await _syncAppleDisplayNameIfNeeded(userCredential.user, appleResult.appleId);
+    return userCredential;
+  }
+
+  Future<({OAuthCredential oauthCredential, AuthorizationCredentialAppleID appleId})?>
+      _requestAppleCredential() async {
+    final rawNonce = _generateNonce();
+    final nonce = _sha256ofString(rawNonce);
+
+    final AuthorizationCredentialAppleID appleCredential;
+    try {
+      appleCredential = await _appleCredentialGetter(
+        scopes: const [
+          AppleIDAuthorizationScopes.email,
+          AppleIDAuthorizationScopes.fullName,
+        ],
+        nonce: nonce,
+      );
+    } on SignInWithAppleAuthorizationException catch (e) {
+      if (e.code == AuthorizationErrorCode.canceled) return null;
+      rethrow;
+    }
+
+    final idToken = appleCredential.identityToken;
+    if (idToken == null || idToken.isEmpty) {
+      throw FirebaseAuthException(
+        code: 'missing-apple-id-token',
+        message: 'Apple ID の認証トークンを取得できませんでした。',
+      );
+    }
+
+    final oauthCredential = OAuthProvider('apple.com').credential(
+      idToken: idToken,
+      rawNonce: rawNonce,
+      accessToken: appleCredential.authorizationCode,
+    );
+    return (oauthCredential: oauthCredential, appleId: appleCredential);
+  }
+
+  /// Appleは初回ログイン時のみ氏名を返すため、Firebase側に未設定なら補完する。
+  Future<void> _syncAppleDisplayNameIfNeeded(
+    User? user,
+    AuthorizationCredentialAppleID appleCredential,
+  ) async {
+    if (user == null || (user.displayName?.isNotEmpty ?? false)) return;
+    final parts = [
+      appleCredential.familyName?.trim(),
+      appleCredential.givenName?.trim(),
+    ].whereType<String>().where((s) => s.isNotEmpty).toList();
+    if (parts.isEmpty) return;
+    try {
+      await user.updateDisplayName(parts.join(' '));
+    } catch (_) {
+      // 表示名の反映に失敗してもサインイン自体は成立させる。
+    }
+  }
+
+  static String _generateNonce([int length = 32]) {
+    const charset = '0123456789ABCDEFGHIJKLMNOPQRSTUVXYZabcdefghijklmnopqrstuvwxyz-._';
+    final random = Random.secure();
+    return List.generate(length, (_) => charset[random.nextInt(charset.length)]).join();
+  }
+
+  static String _sha256ofString(String input) {
+    final bytes = utf8.encode(input);
+    return sha256.convert(bytes).toString();
   }
 
   /// 開発中の動作確認用: GoogleのOAuth設定(承認済みオリジン等)に依存せず
@@ -146,14 +251,41 @@ class AuthRepository {
   Future<void> deleteCurrentUser() async {
     final user = _auth.currentUser;
     if (user == null) return;
+    final isAppleUser = _isAppleUser(user);
     try {
       await user.delete();
     } on FirebaseAuthException catch (e) {
       if (e.code != 'requires-recent-login') rethrow;
-      await _reauthenticateWithGoogle(user);
+      if (isAppleUser) {
+        await _reauthenticateWithApple(user);
+      } else {
+        await _reauthenticateWithGoogle(user);
+      }
       await user.delete();
     }
-    await _signOutGoogleBestEffort();
+    if (!isAppleUser) {
+      await _signOutGoogleBestEffort();
+    }
+  }
+
+  static bool _isAppleUser(User user) {
+    return user.providerData.any((info) => info.providerId == 'apple.com');
+  }
+
+  Future<void> _reauthenticateWithApple(User user) async {
+    final appleResult = await _requestAppleCredential();
+    if (appleResult == null) {
+      throw const AccountDeletionException(AccountDeletionFailure.reauthCancelled);
+    }
+
+    try {
+      await user.reauthenticateWithCredential(appleResult.oauthCredential);
+    } on FirebaseAuthException catch (e) {
+      if (e.code == 'user-mismatch') {
+        throw const AccountDeletionException(AccountDeletionFailure.accountMismatch);
+      }
+      rethrow;
+    }
   }
 
   Future<void> _reauthenticateWithGoogle(User user) async {

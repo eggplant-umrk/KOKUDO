@@ -148,7 +148,7 @@ Future<void> _confirmAndDeleteAccount(BuildContext context) async {
       title: const Text('アカウントを削除しますか?'),
       content: const Text(
         'アカウントと、これまでの走行記録・国道の進捗がすべて削除されます。この操作は取り消せません。\n\n'
-        '本人確認のため、Googleアカウントの選択画面がもう一度出ることがあります。',
+        '本人確認のため、ログイン中のアカウントでの再認証が求められることがあります。',
       ),
       actions: [
         TextButton(
@@ -186,7 +186,7 @@ Future<void> _confirmAndDeleteAccount(BuildContext context) async {
           Text(_deletionSummaryText(summary)),
           const SizedBox(height: 12),
           const Text(
-            '削除すると元に戻せません。同じGoogleアカウントで入り直しても、これまでの記録は復元できません。',
+            '削除すると元に戻せません。同じアカウントで入り直しても、これまでの記録は復元できません。',
             style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: AppColors.danger),
           ),
         ],
@@ -267,7 +267,7 @@ String _deletionFailureMessage(AccountDeletionFailure reason) {
     case AccountDeletionFailure.reauthUnavailable:
       return '本人確認のため、一度ログアウトしてから再度ログインし、もう一度お試しください。';
     case AccountDeletionFailure.accountMismatch:
-      return 'ログイン中のものとは別のGoogleアカウントが選択されました。同じアカウントを選んでください。';
+      return 'ログイン中のものとは別のアカウントが選択されました。同じアカウントを選んでください。';
     case AccountDeletionFailure.timedOut:
       return '時間内に完了しませんでした。削除が済んでいない可能性があります。'
           '通信できる場所で、もう一度お試しください。';

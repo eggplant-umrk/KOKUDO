@@ -1,8 +1,10 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show kDebugMode, kIsWeb;
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform, kDebugMode, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:google_sign_in/google_sign_in.dart';
+import 'package:sign_in_with_apple/sign_in_with_apple.dart';
 
 import '../data/auth_repository.dart';
 import '../data/firestore_sync_repository.dart';
@@ -11,7 +13,9 @@ import '../widgets/google_sign_in_button.dart';
 import '../widgets/gradient_button.dart';
 
 /// Firebase Authenticationによるログイン画面。
-/// 現段階ではGoogleログインの導線のみを実装する（先行準備タスク）。
+///
+/// Android/iOS ではGoogleログインを提供し、iOSではApp Store審査要件に
+/// 合わせて「Appleでサインイン」も提供する。
 ///
 /// Web版はGoogle Identity Servicesの仕様上、アプリ側が用意したボタンから
 /// authenticate()を呼ぶ方式が使えない（SDKが描画するボタン経由でのみ
@@ -20,14 +24,23 @@ import '../widgets/gradient_button.dart';
 /// 購読する方式にしている（PR #13レビュー指摘対応: Web版でログインボタンを
 /// 押しても認証画面が開かず失敗していた不具合の修正）。
 class LoginScreen extends StatefulWidget {
-  const LoginScreen({super.key});
+  const LoginScreen({
+    super.key,
+    @visibleForTesting this.authRepository,
+    @visibleForTesting this.showAppleSignIn,
+  });
+
+  final AuthRepository? authRepository;
+  final bool? showAppleSignIn;
 
   @override
   State<LoginScreen> createState() => _LoginScreenState();
 }
 
 class _LoginScreenState extends State<LoginScreen> {
-  final AuthRepository _auth = AuthRepository.instance;
+  AuthRepository get _auth => widget.authRepository ?? AuthRepository.instance;
+  bool get _shouldShowAppleSignIn =>
+      widget.showAppleSignIn ?? (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS);
   bool _loading = false;
   bool _webButtonReady = false;
   String? _errorMessage;
@@ -87,15 +100,15 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
-  /// 非Web版（Android/iOS）: 従来どおりボタン押下でauthenticate()を呼ぶ。
-  Future<void> _handleGoogleSignIn() async {
+  /// 非Web版（Android/iOS）: 共通のサインイン実行ラッパー。
+  Future<void> _runSignIn(Future<UserCredential?> Function() signInAction) async {
     if (_loading) return;
     setState(() {
       _loading = true;
       _errorMessage = null;
     });
     try {
-      final credential = await _auth.signInWithGoogle();
+      final credential = await signInAction();
       // サインインに成功すると、AuthGateがauthStateChangesを検知して
       // 自動的にメイン画面へ遷移する。キャンセル時はnullが返るのでここで
       // ローディングを解除するだけでよい。
@@ -112,6 +125,10 @@ class _LoginScreenState extends State<LoginScreen> {
       });
     }
   }
+
+  Future<void> _handleGoogleSignIn() => _runSignIn(_auth.signInWithGoogle);
+
+  Future<void> _handleAppleSignIn() => _runSignIn(_auth.signInWithApple);
 
   /// 開発中の動作確認用: GoogleのOAuth「承認済みオリジン」設定に阻まれて
   /// Web版のログインが通らない場合の抜け道。匿名サインインでAuthGateを
@@ -218,26 +235,46 @@ class _LoginScreenState extends State<LoginScreen> {
       return SizedBox(height: 54, child: buildGoogleSignInButton());
     }
 
-    return GradientButton(
-      onPressed: _handleGoogleSignIn,
-      height: 54,
-      child: _loading
-          ? const SizedBox(
-              width: 22,
-              height: 22,
-              child: CircularProgressIndicator(strokeWidth: 2.4, color: Colors.white),
-            )
-          : const Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.login, color: Colors.white, size: 20),
-                SizedBox(width: 8),
-                Text(
-                  'Googleでログイン',
-                  style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w900),
-                ),
-              ],
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (_shouldShowAppleSignIn) ...[
+          Opacity(
+            opacity: _loading ? 0.6 : 1.0,
+            child: IgnorePointer(
+              ignoring: _loading,
+              child: SignInWithAppleButton(
+                onPressed: _handleAppleSignIn,
+                height: 54,
+                text: 'Appleでサインイン',
+                borderRadius: const BorderRadius.all(Radius.circular(AppColors.radiusMd)),
+              ),
             ),
+          ),
+          const SizedBox(height: 12),
+        ],
+        GradientButton(
+          onPressed: _handleGoogleSignIn,
+          height: 54,
+          child: _loading
+              ? const SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(strokeWidth: 2.4, color: Colors.white),
+                )
+              : const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.login, color: Colors.white, size: 20),
+                    SizedBox(width: 8),
+                    Text(
+                      'Googleでログイン',
+                      style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w900),
+                    ),
+                  ],
+                ),
+        ),
+      ],
     );
   }
 }
