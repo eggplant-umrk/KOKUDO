@@ -66,8 +66,9 @@ void main() {
     expect(find.text('もう一度'), findsOneWidget);
     expect(find.text('3.00km を追加しました'), findsNothing);
 
-    // 画面は押せるまま(もう一度追加の画面を開ける)
-    await tester.pumpAndSettle();
+    // 画面は押せるまま(もう一度追加の画面を開ける)。画面下の失敗の知らせが
+    // ボタンに重なっているので、閉じてから押す。
+    await _closeSnackBar(tester);
     await _tapVisible(tester, addButton);
     expect(find.text('走行距離を追加'), findsOneWidget);
   });
@@ -190,8 +191,9 @@ void main() {
       expect(find.text('記録を更新しました'), findsNothing);
       expect(find.text('もう一度'), findsOneWidget);
 
-      // 保存中の印が戻り、記録をタップすると編集シートがまた開く
-      await tester.pumpAndSettle();
+      // 保存中の印が戻り、記録をタップすると編集シートがまた開く。
+      // 画面下の失敗の知らせが記録に重なっているので、閉じてから押す。
+      await _closeSnackBar(tester);
       await _tapVisible(tester, find.byIcon(Icons.straighten).first);
       expect(find.text('保存する'), findsOneWidget);
     });
@@ -233,6 +235,12 @@ Widget _launcher(void Function(BuildContext context) onPressed) {
 Future<void> _makeDatabaseUnopenable() async {
   await AppDatabase.instance.resetForTesting();
   AppDatabase.databasePathOverrideForTesting = Directory.systemTemp.path;
+}
+
+/// 出ている SnackBar を閉じる(下にあるボタンなどを押せるようにする)。
+Future<void> _closeSnackBar(WidgetTester tester) async {
+  ScaffoldMessenger.of(tester.element(find.byType(Scaffold).first)).removeCurrentSnackBar();
+  await tester.pumpAndSettle();
 }
 
 /// 画面外にあるかもしれないので、見える位置まで出してからタップする。

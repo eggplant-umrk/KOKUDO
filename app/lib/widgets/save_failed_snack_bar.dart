@@ -32,7 +32,12 @@ class SaveFailedSnackBar {
   /// 出したままの知らせを閉じる。画面の dispose から呼ぶ。
   ///
   /// dispose の最中に親(ScaffoldMessenger)の状態を変えないよう、
-  /// 次のフレームで閉じる。
+  /// フレームの終わりに閉じる。
+  ///
+  /// 描画の途中(dispose はふつうこちら)なら、そのフレームの終わりに閉じる。
+  /// 描画の外で呼ばれたときは、次のフレームが来るまで閉じないので、
+  /// ensureVisualUpdate でフレームを予定しておく(以前はこれが無く、
+  /// ほかに描画が無いと知らせが出たままになっていた)。
   void dismiss() {
     final controller = _controller;
     if (controller == null || !_open) return;
@@ -44,5 +49,6 @@ class SaveFailedSnackBar {
         // アプリごと閉じられているなど、もう閉じる先が無い。
       }
     });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 }
