@@ -147,17 +147,28 @@ class _HomeScreenState extends State<HomeScreen> {
     if (result == null || result.distanceKm <= 0 || !mounted) return;
 
     final caloriesBurned = (result.distanceKm * 62).round();
-    final justCompleted = await _repo.recordRun(
+    final recordResult = await _repo.recordRun(
       routeId: routeId,
       distanceKm: result.distanceKm,
       durationSeconds: result.durationSeconds,
       caloriesBurned: caloriesBurned,
     );
-    // 手入力の記録も計測と同じようにクラウドへ上げる。失敗しても次回の
-    // 同期で拾われるので、ここでは待たない。
-    unawaited(FirestoreSyncRepository.instance.syncNow());
 
     if (!mounted) return;
+    // 手動の追加でも完走しうるので、計測で完走したときと同じ演出・残距離引き継ぎを出す。
+    if (recordResult.justCompleted) {
+      await handleRouteCompletion(
+        context: context,
+        completedRoute: route,
+        initialResult: recordResult,
+        repository: _repo,
+      );
+      if (!mounted) return;
+    }
+
+    // 引き継ぎ先も含めてローカル表示を更新し、クラウドへ上げる。
+    // 失敗しても次回の同期で拾われるので、ここでは待たない。
+    unawaited(FirestoreSyncRepository.instance.syncNow());
     await _load();
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -166,8 +177,6 @@ class _HomeScreenState extends State<HomeScreen> {
         behavior: SnackBarBehavior.floating,
       ),
     );
-    // 手動の追加でも完走しうるので、計測で完走したときと同じ演出を出す。
-    if (justCompleted) await showCompletionCelebration(context, route);
   }
 
   /// 挑戦する国道がまだ決まっていないときの表示。

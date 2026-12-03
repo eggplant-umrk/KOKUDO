@@ -2,24 +2,102 @@ import 'dart:math';
 
 import 'package:flutter/material.dart';
 
+import '../data/route_repository.dart';
 import '../models/national_route.dart';
+import '../screens/change_route_screen.dart';
 import '../screens/share_completion_screen.dart';
 import '../theme/app_colors.dart';
 import 'gradient_button.dart';
 import 'route_sign_badge.dart';
 
+/// 完走後の一連のフロー（お祝い演出 → 希望時はシェア画面 → 余剰距離があれば引き継ぎ先の国道選択）を実行する。
+/// 引き継ぎ先の国道もその場で完走した場合は、さらに続けて次の引き継ぎ先を選べる。
+Future<void> handleRouteCompletion({
+  required BuildContext context,
+  required NationalRoute completedRoute,
+  required RunRecordResult initialResult,
+  RouteRepository? repository,
+}) async {
+  var currentRoute = completedRoute;
+  var currentResult = initialResult;
+  final repo = repository ?? RouteRepository.instance;
+
+  // await をまたいで context を使わないよう、最初に Navigator と
+  // ScaffoldMessenger を取っておき、以降はこれらの mounted で判定する。
+  final navigator = Navigator.of(context, rootNavigator: true);
+  final messenger = ScaffoldMessenger.maybeOf(context);
+
+  while (currentResult.justCompleted && navigator.mounted) {
+    final wantsShare = await showCompletionCelebration(
+      navigator,
+      currentRoute,
+      remainingKm: currentResult.hasCarryOver ? currentResult.overflowKm : 0,
+    );
+    if (!navigator.mounted) return;
+
+    if (wantsShare == true) {
+      await pushShareCompletion(navigator, currentRoute);
+      if (!navigator.mounted) return;
+    }
+
+    if (!currentResult.hasCarryOver) break;
+
+    final targetRoute = await navigator.push<NationalRoute>(
+      MaterialPageRoute(
+        builder: (_) => ChangeRouteScreen(
+          carryOverKm: currentResult.overflowKm,
+          repository: repo,
+        ),
+      ),
+    );
+    if (targetRoute == null || !navigator.mounted) break;
+
+    // 失敗しても呼び出し元(計測画面の終了処理など)を止めない。ここで例外が
+    // 漏れると、計測画面は onFinish を呼べずに終了処理の途中で固まる。
+    // 走行記録そのものは引き継ぎの前に保存済みで、引き継ぎはトランザクションで
+    // 行うので、失敗しても元の記録はそのまま残る。
+    try {
+      currentResult = await repo.carryOverRemainingDistance(
+        sourceLogId: currentResult.logId,
+        targetRouteId: targetRoute.routeId,
+        remainingKm: currentResult.overflowKm,
+      );
+    } catch (e) {
+      debugPrint('handleRouteCompletion: 残りの距離の引き継ぎに失敗しました: $e');
+      messenger?.showSnackBar(
+        const SnackBar(
+          content: Text('残りの距離を追加できませんでした。走った記録は保存されています。'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      break;
+    }
+    currentRoute = targetRoute;
+  }
+}
+
 /// 完走(路線を100%まで走り切った)タイミングで表示するお祝い演出。
 /// 新規パッケージを追加せず(maplibre_glでGradle互換性トラブルを踏んだ教訓から)、
 /// CustomPainterで紙吹雪を自前描画している。
-Future<void> showCompletionCelebration(BuildContext context, NationalRoute route) {
-  return showGeneralDialog(
-    context: context,
+///
+/// 「SNSでシェア」が押された場合は `true`、閉じられた場合は `false`（または `null`）を返す。
+///
+/// [BuildContext] ではなく [NavigatorState] を受け取る。呼び出し元
+/// ([handleRouteCompletion])はループの中で await をはさんで何度も呼ぶので、
+/// context を渡すと await をまたいで使うことになるため。
+Future<bool?> showCompletionCelebration(
+  NavigatorState navigator,
+  NationalRoute route, {
+  double remainingKm = 0,
+}) {
+  return showGeneralDialog<bool>(
+    context: navigator.context,
     barrierDismissible: true,
     barrierLabel: '完走',
     barrierColor: Colors.black54,
     transitionDuration: const Duration(milliseconds: 420),
     pageBuilder: (context, animation, secondaryAnimation) {
-      return _CompletionCelebrationDialog(route: route);
+      return _CompletionCelebrationDialog(route: route, remainingKm: remainingKm);
     },
     transitionBuilder: (context, animation, secondaryAnimation, child) {
       final curved = CurvedAnimation(parent: animation, curve: Curves.easeOutBack, reverseCurve: Curves.easeIn);
@@ -33,7 +111,8 @@ Future<void> showCompletionCelebration(BuildContext context, NationalRoute route
 
 class _CompletionCelebrationDialog extends StatefulWidget {
   final NationalRoute route;
-  const _CompletionCelebrationDialog({required this.route});
+  final double remainingKm;
+  const _CompletionCelebrationDialog({required this.route, this.remainingKm = 0});
 
   @override
   State<_CompletionCelebrationDialog> createState() => _CompletionCelebrationDialogState();
@@ -81,7 +160,7 @@ class _CompletionCelebrationDialogState extends State<_CompletionCelebrationDial
               ),
             ),
           ),
-          _CelebrationCard(route: route),
+          _CelebrationCard(route: route, remainingKm: widget.remainingKm),
         ],
       ),
     );
@@ -90,14 +169,12 @@ class _CompletionCelebrationDialogState extends State<_CompletionCelebrationDial
 
 class _CelebrationCard extends StatelessWidget {
   final NationalRoute route;
-  const _CelebrationCard({required this.route});
+  final double remainingKm;
+  const _CelebrationCard({required this.route, this.remainingKm = 0});
 
-  /// お祝いを閉じてから共有画面を開く。
-  /// 閉じた後の [context] は使えないので、先に Navigator を取っておく。
+  /// お祝いを閉じてから呼び出し元で共有画面を開く。
   void _openShare(BuildContext context) {
-    final navigator = Navigator.of(context, rootNavigator: true);
-    navigator.pop();
-    pushShareCompletion(navigator, route);
+    Navigator.of(context, rootNavigator: true).pop(true);
   }
 
   @override
@@ -133,6 +210,25 @@ class _CelebrationCard extends StatelessWidget {
               '全${route.totalDistanceKm.toStringAsFixed(1)}kmを走破しました',
               style: const TextStyle(fontSize: 13, color: AppColors.textSecondary),
             ),
+            if (remainingKm >= RunRecordResult.minCarryOverKm) ...[
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: const Color(0x1422588E),
+                  borderRadius: BorderRadius.circular(AppColors.radiusSm),
+                ),
+                child: Text(
+                  '余った ${remainingKm.toStringAsFixed(2)} km を次の国道に追加できます',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.routeSignBlue,
+                  ),
+                ),
+              ),
+            ],
             const SizedBox(height: 24),
             SizedBox(
               width: double.infinity,
@@ -149,14 +245,14 @@ class _CelebrationCard extends StatelessWidget {
             SizedBox(
               width: double.infinity,
               child: TextButton(
-                onPressed: () => Navigator.of(context).pop(),
+                onPressed: () => Navigator.of(context, rootNavigator: true).pop(false),
                 style: TextButton.styleFrom(
                   minimumSize: const Size.fromHeight(44),
                   foregroundColor: AppColors.textSecondary,
                 ),
-                child: const Text(
-                  '閉じる',
-                  style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+                child: Text(
+                  remainingKm >= RunRecordResult.minCarryOverKm ? '残りの距離を追加する国道を選ぶ' : '閉じる',
+                  style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
                 ),
               ),
             ),
