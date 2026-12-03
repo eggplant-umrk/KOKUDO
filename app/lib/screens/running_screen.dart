@@ -10,8 +10,9 @@ import '../models/national_route.dart';
 import '../models/route_checkpoint.dart';
 import '../models/run_log.dart';
 import '../theme/app_colors.dart';
-import '../utils/geo_utils.dart';
 import '../utils/pace_utils.dart';
+import '../utils/run_clock.dart';
+import '../utils/run_distance_tracker.dart';
 import '../widgets/completion_celebration.dart';
 import '../widgets/gradient_button.dart';
 import '../widgets/progress_bar.dart';
@@ -41,10 +42,8 @@ class RunningScreen extends StatefulWidget {
 
 class _RunningScreenState extends State<RunningScreen> with SingleTickerProviderStateMixin {
   static const int _holdToEndMs = 1200;
-  // GPSの測位ノイズによる微小な位置のブレを停止中の移動として
-  // 誤カウントしないための最小移動距離（メートル）。
-  static const double _minMovementMeters = 3.0;
   // OS側に渡す通知間隔のしきい値。これ未満の移動では位置更新が届かない。
+  // 距離に加算するかどうかの判定は RunDistanceTracker が行う。
   static const int _distanceFilterMeters = 3;
 
   final RouteRepository _repo = RouteRepository.instance;
@@ -55,29 +54,30 @@ class _RunningScreenState extends State<RunningScreen> with SingleTickerProvider
   double _startDistanceKm = 0;
 
   bool _hasStarted = false;
-  double _distanceKm = 0;
   bool _isPaused = false;
   bool _finishing = false;
 
-  // 経過時間はカウンタを加算せず、開始時刻からの実時間で求める。
-  // Timer.periodic はアプリがバックグラウンドに回ると間引かれるため、
-  // 加算方式だと画面を消している間の時間が丸ごと欠落してしまう。
-  DateTime? _startedAt;
-  Duration _pausedTotal = Duration.zero;
-  DateTime? _pausedAt;
+  /// 位置情報から走行距離を積み上げる(誤差や飛びの除外もここで行う)。
+  final RunDistanceTracker _tracker = RunDistanceTracker();
+  double get _distanceKm => _tracker.distanceKm;
+
+  /// 経過時間を測る時計。端末の時計ではなく、時刻の変更に影響されない
+  /// 時計で測る。画面の描き直しの回数を数える方式ではないので、アプリが
+  /// 裏に回ってタイマーが間引かれても、経過時間は欠けない。
+  final RunClock _clock = RunClock();
 
   /// 開始から現在までの経過秒数（一時停止していた時間は除く）。
-  int get _durationSeconds {
-    final startedAt = _startedAt;
-    if (startedAt == null) return 0;
-    final until = _pausedAt ?? DateTime.now();
-    final elapsed = until.difference(startedAt) - _pausedTotal;
-    return elapsed.isNegative ? 0 : elapsed.inSeconds;
-  }
+  int get _durationSeconds => _clock.elapsedSeconds;
 
-  Position? _lastPosition;
   StreamSubscription<Position>? _positionSub;
   String? _locationError;
+
+  /// 最後に位置情報を受け取った時刻([_clock] の値)。今の区間でまだ
+  /// 受け取っていなければ null。
+  Duration? _lastFixAt;
+
+  /// 位置情報がしばらく届いていない(受信が止まっているかもしれない)。
+  bool _gpsStale = false;
 
   Timer? _timer;
   late final AnimationController _holdController;
@@ -129,15 +129,24 @@ class _RunningScreenState extends State<RunningScreen> with SingleTickerProvider
   }
 
   /// 画面の時刻表示を1秒ごとに描き直すだけのタイマー。
-  /// 経過時間そのものは [_durationSeconds] が実時間から計算するため、
+  /// 経過時間そのものは [_durationSeconds] が [_clock] から計算するため、
   /// このタイマーが間引かれても記録される時間はずれない。
+  /// あわせて、位置情報が届かなくなっていないかも確かめる。
   void _restartDurationTicker() {
     _timer?.cancel();
     if (!_hasStarted || _isPaused) return;
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
-      setState(() {});
+      setState(() => _gpsStale = _isGpsStale());
     });
+  }
+
+  /// 位置情報が [RunDistanceTracker.staleFixWarningAfter] 以上届いていないか。
+  /// 今の区間でまだ1つも届いていなければ、区間の始まりから数える。
+  bool _isGpsStale() {
+    final lastFixAt = _lastFixAt;
+    final sinceLastFix = lastFixAt == null ? _clock.sinceSegmentStart : _clock.now - lastFixAt;
+    return RunDistanceTracker.isStale(sinceLastFix);
   }
 
   /// 位置情報サービスの有効化・権限を確認する。
@@ -237,31 +246,46 @@ class _RunningScreenState extends State<RunningScreen> with SingleTickerProvider
   /// 一時停止していた間の移動分を距離に含めないようにする。
   void _startPositionStream() {
     _positionSub?.cancel();
-    _lastPosition = null;
+    _tracker.startSegment();
+    _lastFixAt = null;
+    _gpsStale = false;
     _positionSub = Geolocator.getPositionStream(
       locationSettings: _buildLocationSettings(),
-    ).listen(_handlePosition, onError: (Object error) {
-      if (!mounted) return;
-      setState(() => _locationError = '位置情報の取得に失敗しました: $error');
-    });
+    ).listen(
+      _handlePosition,
+      onError: (Object error) {
+        if (!mounted) return;
+        setState(() => _locationError = '位置情報の取得に失敗しました: $error');
+      },
+      // ストリームが閉じると、それ以降は位置情報が届かず距離が増えない。
+      // 黙って止まらないよう、利用者に知らせる(cancel で閉じた場合は呼ばれない)。
+      onDone: () {
+        if (!mounted) return;
+        setState(() => _locationError = '位置情報の受信が止まりました。一時停止してから再開すると、受信をやり直します。');
+      },
+    );
   }
 
-  /// 新しい位置情報を受け取るたびにHaversineの公式で前回位置からの
-  /// 距離を計算し、走行距離に加算する。
+  /// 新しい位置情報を受け取るたびに、[RunDistanceTracker] に渡して
+  /// 走行距離を積み上げる。誤差や飛びの除外は [RunDistanceTracker] が行う。
   void _handlePosition(Position position) {
-    final last = _lastPosition;
-    _lastPosition = position;
-    if (last == null) return;
-
-    final distanceMeters = haversineDistanceMeters(
-      last.latitude,
-      last.longitude,
-      position.latitude,
-      position.longitude,
-    );
-    if (distanceMeters < _minMovementMeters) return;
     if (!mounted) return;
-    setState(() => _distanceKm += distanceMeters / 1000);
+    _lastFixAt = _clock.now;
+    _tracker.addFix(
+      GpsFix(
+        latitude: position.latitude,
+        longitude: position.longitude,
+        accuracyMeters: position.accuracy,
+        timestamp: position.timestamp,
+      ),
+      sinceSegmentStart: _clock.sinceSegmentStart,
+    );
+    setState(() {
+      // 位置情報が届いた = 受信できているので、前に出ていたエラーは消す。
+      // 以前は一度エラーが出ると、正常に測れていても最後まで残っていた。
+      _locationError = null;
+      _gpsStale = false;
+    });
   }
 
   Future<void> _handleStart() async {
@@ -274,9 +298,7 @@ class _RunningScreenState extends State<RunningScreen> with SingleTickerProvider
     setState(() {
       _hasStarted = true;
       _isPaused = false;
-      _startedAt = DateTime.now();
-      _pausedTotal = Duration.zero;
-      _pausedAt = null;
+      _clock.start();
     });
     _startPositionStream();
     _restartDurationTicker();
@@ -286,20 +308,17 @@ class _RunningScreenState extends State<RunningScreen> with SingleTickerProvider
     if (_isPaused) {
       final ready = await _ensureLocationReady();
       if (!ready) return;
-      // 一時停止していた分を累計に足し込んでから再開する。
-      final pausedAt = _pausedAt;
+      // 一時停止していた時間は経過時間から除かれる(RunClock が管理する)。
       setState(() {
-        if (pausedAt != null) {
-          _pausedTotal += DateTime.now().difference(pausedAt);
-        }
-        _pausedAt = null;
+        _clock.resume();
         _isPaused = false;
       });
       _startPositionStream();
     } else {
       setState(() {
-        _pausedAt = DateTime.now();
+        _clock.pause();
         _isPaused = true;
+        _gpsStale = false;
       });
       // 購読を止めるとフォアグラウンドサービスも停止し、常駐通知も消える。
       _positionSub?.cancel();
@@ -422,7 +441,13 @@ class _RunningScreenState extends State<RunningScreen> with SingleTickerProvider
         child: Column(
           children: [
             _buildMiniStepBar(route, nextCheckpoint, currentAbsoluteKm, stepRatio),
-            if (_locationError != null) _buildLocationErrorBanner(_locationError!),
+            if (_locationError != null)
+              _buildLocationErrorBanner(_locationError!)
+            else if (_gpsStale)
+              _buildLocationErrorBanner(
+                '位置情報が${RunDistanceTracker.staleFixWarningAfter.inSeconds}秒以上更新されていません。'
+                '止まっている間は更新されないことがあります。',
+              ),
             Expanded(child: _buildRunMain()),
             _buildSubstatusGrid(caloriesBurned),
             _buildControls(),
@@ -555,7 +580,8 @@ class _RunningScreenState extends State<RunningScreen> with SingleTickerProvider
         children: [
           Expanded(
             child: StatTile(
-              label: '現在のペース',
+              // 中身は開始からの平均(経過時間 ÷ 距離)なので、それに合わせた名前にする。
+              label: '平均ペース',
               value: formatPace(_durationSeconds, _distanceKm),
               valueFontSize: 26,
               dark: true,
