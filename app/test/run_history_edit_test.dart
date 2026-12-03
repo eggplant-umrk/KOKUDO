@@ -190,10 +190,13 @@ void main() {
       );
 
       await tester.pumpWidget(const MaterialApp(home: RunHistoryScreen()));
-      await _pumpUntil(tester, () => find.text('距離').evaluate().isNotEmpty);
+      // 記録カードは、距離の欄にこのアイコンを出している(ラベルの文字は
+      // 「距離 」と末尾に空白が付くので、文字ではなくアイコンで探す)。
+      final distanceIcon = find.byIcon(Icons.straighten);
+      await _pumpUntil(tester, () => distanceIcon.evaluate().isNotEmpty);
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('距離').first);
+      await tester.tap(distanceIcon.first);
       await tester.pumpAndSettle();
       // 入力欄には丸めた値が出ている
       expect(find.text('5.25'), findsOneWidget);
