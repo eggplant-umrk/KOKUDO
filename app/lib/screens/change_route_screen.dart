@@ -5,6 +5,7 @@ import '../data/route_repository.dart';
 import '../models/national_route.dart';
 import '../models/user_route_progress.dart';
 import '../theme/app_colors.dart';
+import '../widgets/load_error_view.dart';
 import '../widgets/route_search_field.dart';
 import '../widgets/route_sign_badge.dart';
 
@@ -60,6 +61,9 @@ class _ChangeRouteScreenState extends State<ChangeRouteScreen> {
   RouteRepository get _repo => widget.repository ?? RouteRepository.instance;
 
   bool _loading = true;
+
+  /// 読み込みに失敗した。読み込み中の表示の代わりに「もう一度読み込む」を出す。
+  bool _loadFailed = false;
   bool _switching = false;
   List<NationalRoute> _routes = const [];
   Map<String, UserRouteProgress> _progressByRoute = const {};
@@ -79,17 +83,40 @@ class _ChangeRouteScreenState extends State<ChangeRouteScreen> {
     super.dispose();
   }
 
+  /// 国道の一覧を読み込む。失敗しても例外は外に出さず、
+  /// [_loadFailed] を立てて「もう一度読み込む」を出す。
   Future<void> _load() async {
-    final routes = await _repo.getRoutes();
-    final activeRouteId = await _repo.getActiveRouteId();
-    final progressByRoute = await _repo.getProgressByRoute();
-    if (!mounted) return;
+    try {
+      final routes = await _repo.getRoutes();
+      final activeRouteId = await _repo.getActiveRouteId();
+      final progressByRoute = await _repo.getProgressByRoute();
+      if (!mounted) return;
+      setState(() {
+        _routes = routes;
+        _progressByRoute = progressByRoute;
+        _activeRouteId = activeRouteId;
+        _loading = false;
+        _loadFailed = false;
+      });
+    } catch (e) {
+      debugPrint('ChangeRouteScreen: 読み込めませんでした: $e');
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _loadFailed = true;
+      });
+    }
+  }
+
+  /// 「もう一度読み込む」。読み込み中は受け付けない(連打で読み込みが
+  /// 同時に何本も走らないように。_loading は setState の中ですぐ立つ)。
+  void _retryLoad() {
+    if (_loading) return;
     setState(() {
-      _routes = routes;
-      _progressByRoute = progressByRoute;
-      _activeRouteId = activeRouteId;
-      _loading = false;
+      _loading = true;
+      _loadFailed = false;
     });
+    _load();
   }
 
   RouteStatus _statusOf(NationalRoute route) {
@@ -183,7 +210,22 @@ class _ChangeRouteScreenState extends State<ChangeRouteScreen> {
     if (confirmed != true || !mounted) return;
 
     setState(() => _switching = true);
-    await _repo.setActiveRoute(route.routeId);
+    try {
+      await _repo.setActiveRoute(route.routeId);
+    } catch (e) {
+      // 以前はここで例外が漏れ、_switching が true のまま残って、
+      // 一覧のどの行も押せなくなっていた。元に戻して理由を知らせる。
+      debugPrint('ChangeRouteScreen: 路線を切り替えられませんでした: $e');
+      if (!mounted) return;
+      setState(() => _switching = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('切り替えを保存できませんでした。もう一度お試しください。'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
     if (!mounted) return;
     Navigator.of(context).pop(true);
   }
@@ -223,6 +265,8 @@ class _ChangeRouteScreenState extends State<ChangeRouteScreen> {
         ),
         body: _loading
             ? const Center(child: CircularProgressIndicator(color: AppColors.routeSignBlue))
+            : _loadFailed
+            ? LoadErrorView(message: '国道の一覧を読み込めませんでした。', onRetry: _retryLoad)
             : SafeArea(
                 top: false,
                 child: Column(

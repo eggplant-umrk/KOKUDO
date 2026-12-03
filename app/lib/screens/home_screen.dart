@@ -9,10 +9,12 @@ import '../models/national_route.dart';
 import '../models/route_checkpoint.dart';
 import '../models/user_route_progress.dart';
 import '../theme/app_colors.dart';
+import '../utils/distance_input.dart';
 import '../utils/pace_utils.dart';
 import '../widgets/completion_celebration.dart';
 import '../widgets/gradient_button.dart';
 import '../widgets/hero_stage.dart';
+import '../widgets/load_error_view.dart';
 import '../widgets/route_sign_badge.dart';
 import '../widgets/stat_tile.dart';
 import 'change_route_screen.dart';
@@ -30,6 +32,9 @@ class _HomeScreenState extends State<HomeScreen> {
   final RouteRepository _repo = RouteRepository.instance;
 
   bool _loading = true;
+
+  /// 読み込みに失敗した。読み込み中の表示の代わりに「もう一度読み込む」を出す。
+  bool _loadFailed = false;
   String? _routeId;
   NationalRoute? _route;
   UserRouteProgress? _progress;
@@ -43,23 +48,46 @@ class _HomeScreenState extends State<HomeScreen> {
     _load();
   }
 
+  /// 表示する内容を読み込む。失敗しても例外は外に出さず、
+  /// [_loadFailed] を立てて「もう一度読み込む」を出す。
   Future<void> _load() async {
-    final routeId = await _repo.getActiveRouteId();
-    final route = routeId == null ? null : await _repo.getRoute(routeId);
-    final progress = routeId == null ? null : await _repo.getProgress(routeId);
-    final today = await _repo.todayTotalDistanceKm();
-    final month = await _repo.monthTotalDistanceKm();
-    final streakDays = await _repo.currentStreakDays();
-    if (!mounted) return;
+    try {
+      final routeId = await _repo.getActiveRouteId();
+      final route = routeId == null ? null : await _repo.getRoute(routeId);
+      final progress = routeId == null ? null : await _repo.getProgress(routeId);
+      final today = await _repo.todayTotalDistanceKm();
+      final month = await _repo.monthTotalDistanceKm();
+      final streakDays = await _repo.currentStreakDays();
+      if (!mounted) return;
+      setState(() {
+        _routeId = routeId;
+        _route = route;
+        _progress = progress;
+        _todayKm = today;
+        _monthKm = month;
+        _streakDays = streakDays;
+        _loading = false;
+        _loadFailed = false;
+      });
+    } catch (e) {
+      debugPrint('HomeScreen: 読み込めませんでした: $e');
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _loadFailed = true;
+      });
+    }
+  }
+
+  /// 「もう一度読み込む」。読み込み中は受け付けない(連打で読み込みが
+  /// 同時に何本も走らないように。_loading は setState の中ですぐ立つ)。
+  void _retryLoad() {
+    if (_loading) return;
     setState(() {
-      _routeId = routeId;
-      _route = route;
-      _progress = progress;
-      _todayKm = today;
-      _monthKm = month;
-      _streakDays = streakDays;
-      _loading = false;
+      _loading = true;
+      _loadFailed = false;
     });
+    _load();
   }
 
   Future<void> _handleChangeRoute() async {
@@ -246,6 +274,12 @@ class _HomeScreenState extends State<HomeScreen> {
         child: const Center(child: CircularProgressIndicator(color: AppColors.routeSignBlue)),
       );
     }
+    if (_loadFailed) {
+      return ColoredBox(
+        color: AppColors.bgSurface,
+        child: LoadErrorView(message: 'ホームの内容を読み込めませんでした。', onRetry: _retryLoad),
+      );
+    }
     if (_route == null) return _buildNoRouteState();
 
     final route = _route!;
@@ -385,7 +419,8 @@ class _AddDistanceSheetState extends State<_AddDistanceSheet> {
 
   void _submit() {
     if (!_formKey.currentState!.validate()) return;
-    final distanceKm = double.parse(_distanceController.text.replaceAll(',', '.'));
+    // validate を通っているので、ここで読めないことは無い。
+    final distanceKm = DistanceInput.parse(_distanceController.text)!;
     final minutes = int.tryParse(_minutesController.text.trim()) ?? 0;
     final seconds = int.tryParse(_secondsController.text.trim()) ?? 0;
     final durationSeconds = minutes * 60 + seconds;
@@ -429,18 +464,13 @@ class _AddDistanceSheetState extends State<_AddDistanceSheet> {
                 controller: _distanceController,
                 autofocus: true,
                 keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]'))],
+                inputFormatters: [DistanceInputFormatter()],
                 decoration: InputDecoration(
                   hintText: '例: 5.2',
                   suffixText: 'km',
                   border: OutlineInputBorder(borderRadius: BorderRadius.circular(AppColors.radiusSm)),
                 ),
-                validator: (value) {
-                  final parsed = double.tryParse((value ?? '').trim().replaceAll(',', '.'));
-                  if (parsed == null || parsed <= 0) return '正しい距離を入力してください';
-                  if (parsed > 500) return '一度に追加できる距離が大きすぎます';
-                  return null;
-                },
+                validator: DistanceInput.validate,
               ),
               const SizedBox(height: 16),
               const Text(

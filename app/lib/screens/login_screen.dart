@@ -43,6 +43,9 @@ class _LoginScreenState extends State<LoginScreen> {
       widget.showAppleSignIn ?? (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS);
   bool _loading = false;
   bool _webButtonReady = false;
+
+  /// Web版: ログインの初期化に失敗した(「もう一度読み込む」を出す)。
+  bool _webInitFailed = false;
   String? _errorMessage;
   StreamSubscription<GoogleSignInAuthenticationEvent>? _webAuthEventsSubscription;
 
@@ -62,8 +65,27 @@ class _LoginScreenState extends State<LoginScreen> {
 
   /// Web版: SDK描画ボタンを表示する前に初期化し、サインインイベントの
   /// 購読を始める。
+  ///
+  /// 初期化に失敗したら、読み込み中の表示を出したままにせず、理由と
+  /// 「もう一度読み込む」を出す(以前は失敗するとボタンが出ないまま
+  /// 読み込み中の表示が続いていた)。
   Future<void> _initWebSignIn() async {
-    await _auth.ensureInitialized();
+    try {
+      await _auth.ensureInitialized();
+    } catch (e) {
+      debugPrint('LoginScreen: Web版のログインを初期化できませんでした: $e');
+      if (!mounted) return;
+      setState(() {
+        _webInitFailed = true;
+        _errorMessage = 'ログインの準備ができませんでした。通信環境を確認して、もう一度お試しください。';
+      });
+      return;
+    }
+    // 初期化を待っている間に画面が閉じられていたら、購読を始めない。
+    // dispose のあとに購読を作ると、解除されずに残ってしまうため。
+    if (!mounted) return;
+    await _webAuthEventsSubscription?.cancel();
+    if (!mounted) return;
     _webAuthEventsSubscription = _auth.authenticationEvents.listen(
       _handleWebAuthenticationEvent,
       onError: (Object _) {
@@ -74,13 +96,24 @@ class _LoginScreenState extends State<LoginScreen> {
         });
       },
     );
-    if (!mounted) return;
     setState(() => _webButtonReady = true);
+  }
+
+  /// Web版: 初期化に失敗したあと、「もう一度読み込む」で初期化をやり直す。
+  void _retryWebSignIn() {
+    // 失敗の表示が出ているときだけ受け付ける(連打で初期化を何本も走らせない)。
+    if (!_webInitFailed) return;
+    setState(() {
+      _webInitFailed = false;
+      _errorMessage = null;
+    });
+    _initWebSignIn();
   }
 
   /// Web版: SDK描画ボタンでユーザーがサインイン操作を完了したときに呼ばれる。
   Future<void> _handleWebAuthenticationEvent(GoogleSignInAuthenticationEvent event) async {
     if (event is! GoogleSignInAuthenticationEventSignIn) return;
+    if (!mounted) return;
     setState(() {
       _loading = true;
       _errorMessage = null;
@@ -220,6 +253,18 @@ class _LoginScreenState extends State<LoginScreen> {
 
   Widget _buildSignInArea() {
     if (kIsWeb) {
+      if (_webInitFailed) {
+        return SizedBox(
+          height: 54,
+          child: Center(
+            child: OutlinedButton.icon(
+              onPressed: _retryWebSignIn,
+              icon: const Icon(Icons.refresh),
+              label: const Text('もう一度読み込む'),
+            ),
+          ),
+        );
+      }
       if (_loading || !_webButtonReady) {
         return const SizedBox(
           height: 54,

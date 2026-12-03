@@ -560,9 +560,14 @@ class RouteRepository {
   /// - 既に走った実績がある(0kmより進んでいる)場合は、その計画をそのまま維持する
   ///   (既存の進捗があれば維持し、後で切り替えて戻せば続きから再開できる)。
   /// 最後に選択内容をapp_settingsに保存する。
+  ///
+  /// 進捗の作成と挑戦路線の保存は、1つのトランザクションで行う。途中で
+  /// 失敗したときに、進捗だけ作られて挑戦路線は変わっていない、という
+  /// 半端な状態を残さないため(失敗したら何も変わらない)。
   Future<void> setActiveRoute(String routeId) async {
     await ensureSeeded();
-    await _setActiveRouteIn(await _db, routeId);
+    final db = await _db;
+    await db.transaction((txn) => _setActiveRouteIn(txn, routeId));
   }
 
   /// [setActiveRoute] の本体。トランザクションの中からも使えるよう
