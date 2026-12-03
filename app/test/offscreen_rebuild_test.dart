@@ -58,13 +58,13 @@ void main() {
       // 別のタブへ(画面外に退避)
       await tester.pumpWidget(tab(active: false));
       expect(find.byType(_CountingScreen, skipOffstage: false), findsOneWidget);
-      expect(tester.widget<Offstage>(find.byType(Offstage)).offstage, isTrue);
+      expect(tester.widget<Offstage>(_inTab(Offstage)).offstage, isTrue);
       expect(tester.state<_CountingScreenState>(find.byType(_CountingScreen, skipOffstage: false)).lastActive, isFalse);
 
       // 戻る
       await tester.pumpWidget(tab(active: true));
       expect(_CountingScreen.created, 1);
-      expect(tester.widget<Offstage>(find.byType(Offstage)).offstage, isFalse);
+      expect(tester.widget<Offstage>(_inTab(Offstage)).offstage, isFalse);
       expect(tester.state<_CountingScreenState>(find.byType(_CountingScreen)).lastActive, isTrue);
     });
 
@@ -74,7 +74,7 @@ void main() {
 
       final tickerMode = tester.widget<TickerMode>(find.descendant(
         of: find.byType(LazyOffstageTab),
-        matching: find.byType(TickerMode),
+        matching: find.byType(TickerMode, skipOffstage: false),
         skipOffstage: false,
       ));
       expect(tickerMode.enabled, isFalse);
@@ -106,7 +106,11 @@ void main() {
       return MaterialApp(home: RunningScreen(onFinish: (_) {}, isActive: active));
     }
 
-    testWidgets('見えていない間は、毎秒のタイマーでも位置情報でも描き直さない。表示に戻れば描き直す', (tester) async {
+    // iOS として動かす。Android だと、計測を始めるときに通知の許可を OS に
+    // 問い合わせる(permission_handler)が、テストではそれに誰も答えないので、
+    // 計測の開始が途中で止まってしまう。
+    testWidgets('見えていない間は、毎秒のタイマーでも位置情報でも描き直さない。表示に戻れば描き直す',
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS), (tester) async {
       await tester.runAsync(() => RouteRepository.instance.setActiveRoute('1'));
       await tester.pumpWidget(screen(active: true));
       await _pumpUntil(tester, () => find.text('スタート').evaluate().isNotEmpty);
@@ -138,6 +142,17 @@ void main() {
       expect(rebuilds, greaterThan(0));
     });
   });
+}
+
+/// 入れ物(LazyOffstageTab)の中にある [type] のウィジェットを探す。
+/// MaterialApp の中(Navigator の Overlay)にも Offstage などがあるので、
+/// 入れ物の中に絞る。
+Finder _inTab(Type type) {
+  return find.descendant(
+    of: find.byType(LazyOffstageTab),
+    matching: find.byType(type, skipOffstage: false),
+    skipOffstage: false,
+  );
 }
 
 /// 作られた回数を数える画面。
