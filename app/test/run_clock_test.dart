@@ -78,6 +78,24 @@ void main() {
     expect(clock.elapsedSeconds, 10);
   });
 
+  test('一時停止中に終了して pause() がもう一度呼ばれても、止めた時刻は変わらず、再開後も正しく数える', () {
+    // 計測画面の流れ: 一時停止 → しばらく後に終了(_finish が pause を呼ぶ)
+    // → 保存に失敗して「あとで」 → 再開。
+    clock.start();
+    time.advance(const Duration(seconds: 40));
+    clock.pause(); // 利用者の一時停止
+    time.advance(const Duration(minutes: 2));
+    clock.pause(); // 終了処理の pause(二重に呼ばれる)
+    expect(clock.isPaused, isTrue);
+    expect(clock.elapsedSeconds, 40);
+
+    time.advance(const Duration(seconds: 30));
+    clock.resume();
+    time.advance(const Duration(seconds: 5));
+    // 止めていた 2分30秒 はすべて除かれる
+    expect(clock.elapsedSeconds, 45);
+  });
+
   test('始める前の一時停止は何もしない', () {
     clock.pause();
     expect(clock.isPaused, isFalse);

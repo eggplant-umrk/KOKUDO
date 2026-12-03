@@ -5,9 +5,11 @@ import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:permission_handler/permission_handler.dart' as ph;
 
+import '../data/active_run_session.dart';
 import '../data/route_repository.dart';
 import '../models/national_route.dart';
 import '../models/route_checkpoint.dart';
+import '../models/run_draft.dart';
 import '../models/run_log.dart';
 import '../theme/app_colors.dart';
 import '../utils/pace_utils.dart';
@@ -40,8 +42,17 @@ class RunningScreen extends StatefulWidget {
   State<RunningScreen> createState() => _RunningScreenState();
 }
 
-class _RunningScreenState extends State<RunningScreen> with SingleTickerProviderStateMixin {
+class _RunningScreenState extends State<RunningScreen>
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   static const int _holdToEndMs = 1200;
+
+  /// 計測中に途中経過を端末へ保存する間隔。
+  ///
+  /// アプリが強制終了されたときに失うのは、最後の保存からこの時間の分だけ
+  /// になる。1回の保存は app_settings への1行の書き込みなので、15秒ごと
+  /// でも電池や容量への影響は小さい。裏に回るとき・一時停止したときにも
+  /// 保存する。
+  static const Duration _draftSaveInterval = Duration(seconds: 15);
   // OS側に渡す通知間隔のしきい値。これ未満の移動では位置更新が届かない。
   // 距離に加算するかどうかの判定は RunDistanceTracker が行う。
   static const int _distanceFilterMeters = 3;
@@ -79,12 +90,32 @@ class _RunningScreenState extends State<RunningScreen> with SingleTickerProvider
   /// 位置情報がしばらく届いていない(受信が止まっているかもしれない)。
   bool _gpsStale = false;
 
+  /// 計測を始めた時刻(途中経過に残す表示用。経過時間の計算には使わない)。
+  DateTime? _startedWallAt;
+
+  /// 最後に途中経過を保存した時刻([_clock] の値)。
+  Duration? _lastDraftSavedAt;
+
+  /// 書き込み中の途中経過(最後に始めた書き込み。前の書き込みにつないである)。
+  ///
+  /// [_finish] は、記録を保存する前にこれを待つ。書き込み中の途中経過が、
+  /// 記録のトランザクション(途中経過を消す)より後に書き込まれると、
+  /// 保存し終えた走りの途中経過が復活し、次に開いたときに二重に記録できて
+  /// しまうため。sqflite が受け付けた順に処理することには頼らない。
+  Future<void>? _pendingDraftWrite;
+
+  /// 走行記録として保存し終えた。これ以降は途中経過を保存しない
+  /// (保存し終えたあとに途中経過が残ると、次に開いたときに二重に
+  /// 記録できてしまうため)。
+  bool _runSaved = false;
+
   Timer? _timer;
   late final AnimationController _holdController;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _holdController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: _holdToEndMs),
@@ -122,23 +153,112 @@ class _RunningScreenState extends State<RunningScreen> with SingleTickerProvider
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    // ログアウトなどで計測の途中に破棄される場合も、計測中の登録は外す。
+    // 途中経過は直前に保存してある(ログアウトは ActiveRunSession.saveDraftNow
+    // を呼んでから行う)。
+    if (_hasStarted && !_runSaved) ActiveRunSession.instance.detach();
     _timer?.cancel();
     _positionSub?.cancel();
     _holdController.dispose();
     super.dispose();
   }
 
+  /// アプリが裏に回る・閉じられそうなときは、途中経過をすぐ保存する。
+  /// 裏に回ったあとに OS に終了させられても、そこまでの記録を残すため。
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      unawaited(_saveDraft());
+    }
+  }
+
   /// 画面の時刻表示を1秒ごとに描き直すだけのタイマー。
   /// 経過時間そのものは [_durationSeconds] が [_clock] から計算するため、
   /// このタイマーが間引かれても記録される時間はずれない。
-  /// あわせて、位置情報が届かなくなっていないかも確かめる。
+  /// あわせて、位置情報が届かなくなっていないかを確かめ、
+  /// [_draftSaveInterval] ごとに途中経過を保存する。
   void _restartDurationTicker() {
     _timer?.cancel();
     if (!_hasStarted || _isPaused) return;
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
       setState(() => _gpsStale = _isGpsStale());
+      final lastSaved = _lastDraftSavedAt;
+      if (lastSaved == null || _clock.now - lastSaved >= _draftSaveInterval) {
+        unawaited(_saveDraft());
+      }
     });
+  }
+
+  /// 今の途中経過を端末に保存する。
+  ///
+  /// 計測が始まっていない・終了の保存が済んだあとは何もしない。保存に
+  /// 失敗しても計測は止めない(途中経過が残らないだけで、計測そのものには
+  /// 影響しない)。
+  ///
+  /// 終了の保存処理中([_finishing])も、[force] でなければ何もしない。
+  /// 走行記録の保存と同じトランザクションで途中経過を消すので、その後ろに
+  /// 途中経過の書き込みが割り込むと(保存中にアプリが裏に回ったときなど)、
+  /// 保存し終えた走りの途中経過が残り、次に開いたときに二重に記録できて
+  /// しまう。保存に失敗したときだけ、[force] で残す。
+  ///
+  /// 書き込みは [_pendingDraftWrite] に順につなぎ、前の書き込みが終わって
+  /// から次を始める。[_finish] は記録を保存する前にこれを待つ。
+  Future<void> _saveDraft({bool force = false}) {
+    final routeId = _routeId;
+    final startedWallAt = _startedWallAt;
+    if (!_hasStarted || _runSaved || routeId == null || startedWallAt == null) {
+      return Future<void>.value();
+    }
+    if (_finishing && !force) return Future<void>.value();
+    _lastDraftSavedAt = _clock.now;
+    // 書き込む値は、呼ばれた時点のものに決めておく。
+    final draft = RunDraft(
+      routeId: routeId,
+      distanceKm: _distanceKm,
+      durationSeconds: _durationSeconds,
+      startedAt: startedWallAt,
+      savedAt: DateTime.now(),
+    );
+    final write = _writeDraft(draft, after: _pendingDraftWrite);
+    _pendingDraftWrite = write;
+    return write;
+  }
+
+  /// [draft] を端末に書き込む。[after] があれば、その書き込みが終わってから
+  /// 書き込む。
+  ///
+  /// この Future は失敗で終わらない。前の書き込みの失敗も、この書き込みの
+  /// 失敗もここで捕まえる。失敗した Future が [_pendingDraftWrite] に残ると、
+  /// 次の書き込みや [_finish] の await に例外が伝わり、終了処理が止まって
+  /// しまうため。
+  Future<void> _writeDraft(RunDraft draft, {Future<void>? after}) async {
+    if (after != null) {
+      try {
+        await after;
+      } catch (_) {
+        // 前の書き込みの失敗は、その書き込みの側で記録済み。ここでは次へ進む。
+      }
+    }
+    try {
+      await _repo.saveRunDraft(draft);
+    } catch (e) {
+      debugPrint('RunningScreen: 途中経過を保存できませんでした: $e');
+    }
+  }
+
+  /// 途中経過を消す。0kmで終えたとき(記録するものが無いとき)に呼ぶ。
+  Future<void> _clearDraft() async {
+    try {
+      await _repo.clearRunDraft();
+    } catch (e) {
+      // 消せなくても、次に開いたときに「記録しますか」と聞かれるだけ。
+      debugPrint('RunningScreen: 途中経過を消せませんでした: $e');
+    }
   }
 
   /// 位置情報が [RunDistanceTracker.staleFixWarningAfter] 以上届いていないか。
@@ -299,15 +419,22 @@ class _RunningScreenState extends State<RunningScreen> with SingleTickerProvider
       _hasStarted = true;
       _isPaused = false;
       _clock.start();
+      _startedWallAt = DateTime.now();
+      _lastDraftSavedAt = null;
     });
+    // 計測中であることを設定シート(ログアウト前の確認)に伝える。
+    ActiveRunSession.instance.attach(_saveDraft);
     _startPositionStream();
     _restartDurationTicker();
   }
 
   Future<void> _togglePause() async {
+    // 終了の保存処理中は、一時停止・再開を受け付けない。再開されると、
+    // 保存している間に位置情報の受信と常駐通知が復活してしまう。
+    if (_finishing) return;
     if (_isPaused) {
       final ready = await _ensureLocationReady();
-      if (!ready) return;
+      if (!ready || _finishing || !mounted) return;
       // 一時停止していた時間は経過時間から除かれる(RunClock が管理する)。
       setState(() {
         _clock.resume();
@@ -323,6 +450,7 @@ class _RunningScreenState extends State<RunningScreen> with SingleTickerProvider
       // 購読を止めるとフォアグラウンドサービスも停止し、常駐通知も消える。
       _positionSub?.cancel();
       _positionSub = null;
+      unawaited(_saveDraft());
     }
     _restartDurationTicker();
   }
@@ -338,33 +466,65 @@ class _RunningScreenState extends State<RunningScreen> with SingleTickerProvider
     _holdController.stop();
     _holdController.value = 0;
     if (_finishing) return;
-    _finishing = true;
+    // setState で描き直し、一時停止ボタンを押せない見た目にする。
+    setState(() => _finishing = true);
 
     _timer?.cancel();
+    // 保存している間に経過時間が進まないよう、時計を止める。保存に失敗して
+    // 計測画面に戻るときは、一時停止の状態から再開できる。
+    // 一時停止中に終了した場合も呼んでよい(RunClock.pause は、止まっている
+    // ときは何もせず、止めた時刻も変えない)。
+    _clock.pause();
     // 購読を止めるとフォアグラウンドサービスも終了し、常駐通知が消える。
     _positionSub?.cancel();
     _positionSub = null;
 
     final routeId = _routeId;
-    // 経過時間は実時間から計算しているため、読むたびに値が変わる。
     // 記録と画面表示で1秒ずれないよう、ここで一度だけ確定させる。
     final durationSeconds = _durationSeconds;
-    final caloriesBurned = (_distanceKm * 62).round();
-    final result = RunResult(
-      distanceKm: _distanceKm,
-      durationSeconds: durationSeconds,
-      caloriesBurned: caloriesBurned,
-    );
+    final distanceKm = _distanceKm;
+    final caloriesBurned = (distanceKm * 62).round();
+
+    // 書き込み中の途中経過があれば、終わるのを待ってから記録する(0kmで
+    // 途中経過を消すときも同じ)。_finishing を立てたので、ここから先に
+    // 新しい途中経過の書き込みが始まることは無い。
+    final pendingDraftWrite = _pendingDraftWrite;
+    if (pendingDraftWrite != null) await pendingDraftWrite;
 
     RunRecordResult? recordResult;
-    if (routeId != null && _distanceKm > 0) {
-      recordResult = await _repo.recordRun(
+    if (routeId != null && distanceKm > 0) {
+      recordResult = await _recordRunWithRetry(
         routeId: routeId,
-        distanceKm: _distanceKm,
+        distanceKm: distanceKm,
         durationSeconds: durationSeconds,
         caloriesBurned: caloriesBurned,
       );
+      if (recordResult == null) {
+        // 保存できず、利用者が「あとで」を選んだ。途中経過は端末に残して
+        // あるので、一時停止の状態で計測画面に戻す(もう一度終了も、再開もできる)。
+        if (mounted) {
+          setState(() {
+            _finishing = false;
+            _isPaused = true;
+          });
+        }
+        return;
+      }
     }
+
+    // 記録として保存し終えた(または0kmで保存するものが無い)ので、以後は
+    // 途中経過を保存しない。記録したときの途中経過は、記録と同じ
+    // トランザクションで消してある(recordRun の clearRunDraft)。
+    _runSaved = true;
+    if (recordResult == null) await _clearDraft();
+    ActiveRunSession.instance.detach();
+
+    final result = RunResult(
+      distanceKm: distanceKm,
+      durationSeconds: durationSeconds,
+      caloriesBurned: caloriesBurned,
+      recorded: recordResult != null,
+    );
 
     if (!mounted) return;
     // この一本で国道を走り切ったときの演出（と残距離の引き継ぎ先選択）。
@@ -380,6 +540,58 @@ class _RunningScreenState extends State<RunningScreen> with SingleTickerProvider
       if (!mounted) return;
     }
     widget.onFinish(result);
+  }
+
+  /// 走行記録を保存する。失敗したら、途中経過を端末に残したうえで、
+  /// もう一度試すかを利用者に聞く(黙って捨てない)。
+  ///
+  /// 保存できたらその結果を、利用者が「あとで」を選んだら null を返す。
+  Future<RunRecordResult?> _recordRunWithRetry({
+    required String routeId,
+    required double distanceKm,
+    required int durationSeconds,
+    required int caloriesBurned,
+  }) async {
+    while (true) {
+      try {
+        return await _repo.recordRun(
+          routeId: routeId,
+          distanceKm: distanceKm,
+          durationSeconds: durationSeconds,
+          caloriesBurned: caloriesBurned,
+          clearRunDraft: true,
+        );
+      } catch (e) {
+        debugPrint('RunningScreen: 走行記録を保存できませんでした: $e');
+        // ここまでの記録を、次に開いたときに追加できるよう残しておく。
+        // トランザクションごと取り消されているので、二重にはならない。
+        await _saveDraft(force: true);
+        if (!mounted) return null;
+        final retry = await showDialog<bool>(
+          context: context,
+          barrierDismissible: false,
+          builder: (dialogContext) => AlertDialog(
+            title: const Text('記録を保存できませんでした'),
+            content: Text(
+              '${distanceKm.toStringAsFixed(2)}km の記録を保存できませんでした。もう一度試しますか？\n\n'
+              '「あとで」を選んだ場合も、ここまでの記録は端末に残ります。'
+              'この画面からもう一度終了するか、次にアプリを開いたときに記録できます。',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(false),
+                child: const Text('あとで'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(true),
+                child: const Text('もう一度試す', style: TextStyle(fontWeight: FontWeight.w700)),
+              ),
+            ],
+          ),
+        );
+        if (retry != true || !mounted) return null;
+      }
+    }
   }
 
   @override
@@ -631,17 +843,22 @@ class _RunningScreenState extends State<RunningScreen> with SingleTickerProvider
   }
 
   Widget _buildPauseButton() {
+    // 終了の保存処理中は押せないようにし、薄く表示して押せないことを示す。
     return GestureDetector(
-      onTap: _togglePause,
-      child: Container(
-        width: 76,
-        height: 76,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: Colors.white.withValues(alpha: 0.08),
-          border: Border.all(color: Colors.white.withValues(alpha: 0.2), width: 2),
+      onTap: _finishing ? null : _togglePause,
+      child: AnimatedOpacity(
+        opacity: _finishing ? 0.35 : 1,
+        duration: const Duration(milliseconds: 150),
+        child: Container(
+          width: 76,
+          height: 76,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: Colors.white.withValues(alpha: 0.08),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.2), width: 2),
+          ),
+          child: Icon(_isPaused ? Icons.play_arrow : Icons.pause, color: Colors.white, size: 26),
         ),
-        child: Icon(_isPaused ? Icons.play_arrow : Icons.pause, color: Colors.white, size: 26),
       ),
     );
   }

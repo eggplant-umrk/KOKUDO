@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../data/account_deletion.dart';
+import '../data/active_run_session.dart';
 import '../data/account_service.dart';
 import '../data/auth_repository.dart';
 import '../screens/privacy_policy_screen.dart';
@@ -84,7 +85,7 @@ class _SettingsSheet extends StatelessWidget {
             title: const Text('ログアウト', style: TextStyle(fontWeight: FontWeight.w700)),
             onTap: () {
               Navigator.of(context).pop();
-              unawaited(_signOut(parentContext));
+              unawaited(_signOutAfterRunCheck(parentContext));
             },
           ),
           ListTile(
@@ -107,6 +108,56 @@ class _SettingsSheet extends StatelessWidget {
       ),
     );
   }
+}
+
+/// 計測中なら確認してから、ログアウトする。
+Future<void> _signOutAfterRunCheck(BuildContext context) async {
+  final proceed = await confirmSignOutDuringRun(context);
+  if (!proceed || !context.mounted) return;
+  await _signOut(context);
+}
+
+/// 計測中にログアウトしようとしたときの確認。
+///
+/// ログアウトすると計測画面ごと破棄され、計測が止まる。以前は何の確認も
+/// なく、走っている途中の記録が黙って捨てられていた。
+///
+/// 計測中でなければ、何も聞かずに true を返す。計測中なら確認ダイアログを
+/// 出し、ログアウトを選んだら途中経過を端末に保存してから true を返す
+/// (保存した途中経過は、次に同じアカウントでログインしたときに記録できる)。
+@visibleForTesting
+Future<bool> confirmSignOutDuringRun(BuildContext context, {ActiveRunSession? session}) async {
+  final runSession = session ?? ActiveRunSession.instance;
+  if (!runSession.isActive) return true;
+
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: const Text('計測中です'),
+      content: const Text(
+        'ログアウトすると、計測は止まります。\n\n'
+        'ここまでの記録は端末に残り、次に同じアカウントでログインしたときに、記録に追加するかを選べます。\n\n'
+        'ログアウトしますか？',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(dialogContext).pop(false),
+          child: const Text('キャンセル'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.of(dialogContext).pop(true),
+          child: const Text(
+            'ログアウトする',
+            style: TextStyle(fontWeight: FontWeight.w700, color: AppColors.danger),
+          ),
+        ),
+      ],
+    ),
+  );
+  if (confirmed != true) return false;
+  // ログアウトでユーザーが変わる前に、今のアカウントの途中経過として保存する。
+  await runSession.saveDraftNow();
+  return true;
 }
 
 /// ログアウトする。
