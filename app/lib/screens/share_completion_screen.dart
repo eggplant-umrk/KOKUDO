@@ -11,6 +11,7 @@ import '../models/national_route.dart';
 import '../models/run_log.dart';
 import '../theme/app_colors.dart';
 import '../widgets/gradient_button.dart';
+import '../widgets/load_error_view.dart';
 import '../widgets/share_card.dart';
 
 /// 完走画像のプレビューを開く。
@@ -60,13 +61,37 @@ class _ShareCompletionScreenState extends State<ShareCompletionScreen> {
   bool _sharing = false;
   ShareCardData? _data;
 
+  /// 読み込みに失敗した。読み込み中の表示の代わりに「もう一度読み込む」を出す。
+  bool _loadFailed = false;
+
   @override
   void initState() {
     super.initState();
     _load();
   }
 
+  /// 画像に載せる内容を読み込む。失敗しても例外は外に出さず、
+  /// [_loadFailed] を立てて「もう一度読み込む」を出す。
   Future<void> _load() async {
+    try {
+      await _loadData();
+    } catch (e) {
+      debugPrint('ShareCompletionScreen: 読み込めませんでした: $e');
+      if (!mounted) return;
+      setState(() => _loadFailed = true);
+    }
+  }
+
+  /// 「もう一度読み込む」。失敗の表示が出ているときだけ受け付ける
+  /// (連打で読み込みが同時に何本も走らないように。_loadFailed は
+  /// setState の中ですぐ下りる)。
+  void _retryLoad() {
+    if (!_loadFailed) return;
+    setState(() => _loadFailed = false);
+    _load();
+  }
+
+  Future<void> _loadData() async {
     final route = widget.route;
     await RouteCatalog.load();
     await PrefectureShapes.load();
@@ -159,7 +184,9 @@ class _ShareCompletionScreenState extends State<ShareCompletionScreen> {
           style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: AppColors.textPrimary),
         ),
       ),
-      body: data == null
+      body: _loadFailed
+          ? LoadErrorView(message: 'シェア用の画像を作るための情報を読み込めませんでした。', onRetry: _retryLoad)
+          : data == null
           ? const Center(child: CircularProgressIndicator(color: AppColors.routeSignBlue))
           : SafeArea(
               child: Column(

@@ -10,6 +10,7 @@ import '../models/run_log.dart';
 import '../theme/app_colors.dart';
 import '../utils/pace_utils.dart';
 import '../widgets/gradient_button.dart';
+import '../widgets/load_error_view.dart';
 import '../widgets/route_sign_badge.dart';
 import '../widgets/stat_tile.dart';
 
@@ -30,6 +31,9 @@ class _RunHistoryScreenState extends State<RunHistoryScreen> {
   final RouteRepository _repo = RouteRepository.instance;
 
   bool _loading = true;
+
+  /// 読み込みに失敗した。読み込み中の表示の代わりに「もう一度読み込む」を出す。
+  bool _loadFailed = false;
   List<RunLog> _logs = const [];
   Map<String, NationalRoute> _routesById = const {};
 
@@ -44,16 +48,39 @@ class _RunHistoryScreenState extends State<RunHistoryScreen> {
     _load();
   }
 
+  /// 記録を読み込む。失敗しても例外は外に出さず、
+  /// [_loadFailed] を立てて「もう一度読み込む」を出す。
   Future<void> _load() async {
-    final logs = await _repo.getRunLogs();
-    final routes = await _repo.getRoutes();
-    logs.sort((a, b) => b.recordedAt.compareTo(a.recordedAt));
-    if (!mounted) return;
+    try {
+      final logs = await _repo.getRunLogs();
+      final routes = await _repo.getRoutes();
+      logs.sort((a, b) => b.recordedAt.compareTo(a.recordedAt));
+      if (!mounted) return;
+      setState(() {
+        _logs = logs;
+        _routesById = {for (final r in routes) r.routeId: r};
+        _loading = false;
+        _loadFailed = false;
+      });
+    } catch (e) {
+      debugPrint('RunHistoryScreen: 読み込めませんでした: $e');
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _loadFailed = true;
+      });
+    }
+  }
+
+  /// 「もう一度読み込む」。読み込み中は受け付けない(連打で読み込みが
+  /// 同時に何本も走らないように。_loading は setState の中ですぐ立つ)。
+  void _retryLoad() {
+    if (_loading) return;
     setState(() {
-      _logs = logs;
-      _routesById = {for (final r in routes) r.routeId: r};
-      _loading = false;
+      _loading = true;
+      _loadFailed = false;
     });
+    _load();
   }
 
   static DateTime _dateOnly(DateTime d) => DateTime(d.year, d.month, d.day);
@@ -147,6 +174,8 @@ class _RunHistoryScreenState extends State<RunHistoryScreen> {
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator(color: AppColors.routeSignBlue))
+          : _loadFailed
+          ? LoadErrorView(message: 'ラン履歴を読み込めませんでした。', onRetry: _retryLoad)
           : SafeArea(
               top: false,
               // カレンダー・サマリー・記録リストをまとめて1つのスクロール領域にする。

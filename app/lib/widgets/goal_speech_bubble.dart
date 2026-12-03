@@ -55,7 +55,13 @@ class _GoalSpeechBubbleState extends State<GoalSpeechBubble> {
     super.didUpdateWidget(oldWidget);
     final text = widget.runsPerWeekGoal?.toString() ?? '';
     if (_runsController.text != text) {
-      _runsController.value = TextEditingValue(text: text);
+      // 入力が丸められて(「9」→「7」など)文字を置き換えるとき、選択位置を
+      // 指定しないとカーソルが先頭に飛び、続けて打った文字が前に入って
+      // しまう。末尾に置き直す。
+      _runsController.value = TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+      );
     }
   }
 

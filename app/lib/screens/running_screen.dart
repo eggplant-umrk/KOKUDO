@@ -375,7 +375,9 @@ class _RunningScreenState extends State<RunningScreen>
       _handlePosition,
       onError: (Object error) {
         if (!mounted) return;
-        setState(() => _locationError = '位置情報の取得に失敗しました: $error');
+        // 例外の中身(内部のメッセージ)は画面に出さず、ログにだけ残す。
+        debugPrint('RunningScreen: 位置情報の取得に失敗しました: $error');
+        setState(() => _locationError = '位置情報の取得に失敗しました。電波の届く場所で、しばらくお待ちください。');
       },
       // ストリームが閉じると、それ以降は位置情報が届かず距離が増えない。
       // 黙って止まらないよう、利用者に知らせる(cancel で閉じた場合は呼ばれない)。

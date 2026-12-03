@@ -5,6 +5,7 @@ import '../models/national_route.dart';
 import '../models/user_route_progress.dart';
 import '../theme/app_colors.dart';
 import '../widgets/japan_map_panel.dart';
+import '../widgets/load_error_view.dart';
 import '../widgets/map_legend.dart';
 import '../widgets/route_card.dart';
 import '../widgets/route_search_field.dart';
@@ -42,6 +43,9 @@ class _MapCollectionScreenState extends State<MapCollectionScreen> {
   final TextEditingController _queryController = TextEditingController();
 
   bool _loading = true;
+
+  /// 読み込みに失敗した。読み込み中の表示の代わりに「もう一度読み込む」を出す。
+  bool _loadFailed = false;
   List<NationalRoute> _routes = const [];
   Map<String, UserRouteProgress> _progressByRoute = const {};
   Map<String, RouteStatus> _statusByRoute = const {};
@@ -73,28 +77,51 @@ class _MapCollectionScreenState extends State<MapCollectionScreen> {
     }
   }
 
+  /// 地図と一覧の内容を読み込む。失敗しても例外は外に出さず、
+  /// [_loadFailed] を立てて「もう一度読み込む」を出す。
   Future<void> _load() async {
-    final routes = await _repo.getRoutes();
-    // 459路線ぶんを1路線ずつ問い合わせると起動が遅くなるため、進捗はまとめて取る。
-    final progressByRoute = await _repo.getProgressByRoute();
-    final statusByRoute = {
-      for (final route in routes)
-        route.routeId: RouteRepository.statusOfProgress(progressByRoute[route.routeId]),
-    };
-    final completedCount = await _repo.completedRouteCount();
-    final cumulativeKm = await _repo.cumulativeDistanceKm();
-    final coverage = await _repo.coverageRatio();
+    try {
+      final routes = await _repo.getRoutes();
+      // 459路線ぶんを1路線ずつ問い合わせると起動が遅くなるため、進捗はまとめて取る。
+      final progressByRoute = await _repo.getProgressByRoute();
+      final statusByRoute = {
+        for (final route in routes)
+          route.routeId: RouteRepository.statusOfProgress(progressByRoute[route.routeId]),
+      };
+      final completedCount = await _repo.completedRouteCount();
+      final cumulativeKm = await _repo.cumulativeDistanceKm();
+      final coverage = await _repo.coverageRatio();
 
-    if (!mounted) return;
+      if (!mounted) return;
+      setState(() {
+        _routes = routes;
+        _progressByRoute = progressByRoute;
+        _statusByRoute = statusByRoute;
+        _completedCount = completedCount;
+        _cumulativeKm = cumulativeKm;
+        _coverage = coverage;
+        _loading = false;
+        _loadFailed = false;
+      });
+    } catch (e) {
+      debugPrint('MapCollectionScreen: 読み込めませんでした: $e');
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _loadFailed = true;
+      });
+    }
+  }
+
+  /// 「もう一度読み込む」。読み込み中は受け付けない(連打で読み込みが
+  /// 同時に何本も走らないように。_loading は setState の中ですぐ立つ)。
+  void _retryLoad() {
+    if (_loading) return;
     setState(() {
-      _routes = routes;
-      _progressByRoute = progressByRoute;
-      _statusByRoute = statusByRoute;
-      _completedCount = completedCount;
-      _cumulativeKm = cumulativeKm;
-      _coverage = coverage;
-      _loading = false;
+      _loading = true;
+      _loadFailed = false;
     });
+    _load();
   }
 
   RouteStatus _statusOf(String routeId) => _statusByRoute[routeId] ?? RouteStatus.notStarted;
@@ -118,6 +145,12 @@ class _MapCollectionScreenState extends State<MapCollectionScreen> {
       return Container(
         color: AppColors.bgSurface,
         child: const Center(child: CircularProgressIndicator(color: AppColors.routeSignBlue)),
+      );
+    }
+    if (_loadFailed) {
+      return ColoredBox(
+        color: AppColors.bgSurface,
+        child: LoadErrorView(message: '地図の内容を読み込めませんでした。', onRetry: _retryLoad),
       );
     }
 
