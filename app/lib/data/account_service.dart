@@ -9,7 +9,8 @@ import 'route_repository.dart';
 ///
 /// 順番に意味がある:
 /// 1. クラウドのデータを消す(認証が生きているうちでないとルールで拒否される)
-/// 2. Firebase Authentication のユーザーを消す(必要なら再認証)
+/// 2. Firebase Authentication のユーザーを消す(必要なら再認証。Apple ユーザーは
+///    トークンの無効化も行う)
 /// 3. 端末内の記録を消す
 ///
 /// 2で止まった場合、クラウドだけが空で端末内の記録は残っている状態になる。
@@ -41,20 +42,25 @@ class AccountService {
   /// 利用者には「失敗した」ではなく「完了していないかもしれない」と伝える。
   static const Duration _deletionTimeout = Duration(seconds: 30);
 
-  Future<void> deleteAccount() {
-    return _deleteAccount().timeout(
+  /// Apple でサインインしたユーザーは、先に Apple の確認画面を出してから
+  /// 制限時間つきの削除に入る。確認画面は利用者の操作を待つので、制限時間の
+  /// 中で出すと、操作している間に「完了していないかもしれない」と出てしまう。
+  /// 確認画面がキャンセルされた場合は、何も消さずに reauthCancelled で戻る。
+  Future<void> deleteAccount() async {
+    final appleCredential = await AuthRepository.instance.prepareAccountDeletion();
+    return _deleteAccount(appleCredential).timeout(
       _deletionTimeout,
       onTimeout: () => throw const AccountDeletionException(AccountDeletionFailure.timedOut),
     );
   }
 
-  Future<void> _deleteAccount() async {
+  Future<void> _deleteAccount(AppleReauthCredential? appleCredential) async {
     final uid = AuthRepository.instance.currentUser?.uid;
     if (uid == null) return;
 
     await FirestoreSyncRepository.instance.deleteCloudData(uid);
     try {
-      await AuthRepository.instance.deleteCurrentUser();
+      await AuthRepository.instance.deleteCurrentUser(appleCredential: appleCredential);
     } catch (_) {
       // 認証を消せなかった = まだログイン中。クラウドだけ空の状態なので、
       // 端末内の記録を書き戻してから中断する。書き戻し自体に失敗しても、

@@ -2,6 +2,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_auth_mocks/firebase_auth_mocks.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kokudo/data/account_deletion.dart';
 import 'package:kokudo/data/auth_repository.dart';
 import 'package:kokudo/screens/login_screen.dart';
 import 'package:sign_in_with_apple/sign_in_with_apple.dart';
@@ -121,4 +122,151 @@ void main() {
       expect(find.text('Googleでログイン'), findsOneWidget);
     });
   });
+
+  group('AuthRepository のアカウント削除(Apple ユーザー)', () {
+    test('直近のログインが無く requires-recent-login になる状態でも、再認証 → トークン無効化 → 削除の順で消せる', () async {
+      final calls = <String>[];
+      final auth = _RecordingAuth(_AppleUser(calls), calls);
+      var getterCalls = 0;
+      final repo = AuthRepository.forTesting(
+        auth: auth,
+        appleCredentialGetter: ({required scopes, nonce}) async {
+          getterCalls++;
+          return _appleCredential('auth-code-xyz');
+        },
+      );
+
+      // AccountService と同じく、制限時間に入る前に確認画面を出してから消す。
+      final prepared = await repo.prepareAccountDeletion();
+      await repo.deleteCurrentUser(appleCredential: prepared);
+
+      expect(calls, ['reauthenticate', 'revoke:auth-code-xyz', 'delete']);
+      // 確認画面は1回だけ(準備で取ったものを削除で使い回す)。
+      expect(getterCalls, 1);
+    });
+
+    test('Apple の確認画面がキャンセルされたら reauthCancelled を投げ、何も消さない', () async {
+      final calls = <String>[];
+      final auth = _RecordingAuth(_AppleUser(calls), calls);
+      final repo = AuthRepository.forTesting(
+        auth: auth,
+        appleCredentialGetter: ({required scopes, nonce}) async {
+          throw const SignInWithAppleAuthorizationException(
+            code: AuthorizationErrorCode.canceled,
+            message: 'User canceled',
+          );
+        },
+      );
+
+      await expectLater(
+        repo.prepareAccountDeletion(),
+        throwsA(isA<AccountDeletionException>()
+            .having((e) => e.reason, 'reason', AccountDeletionFailure.reauthCancelled)),
+      );
+      expect(calls, isEmpty);
+    });
+
+    test('別の Apple ID で再認証された(user-mismatch)ら accountMismatch を投げ、無効化も削除もしない', () async {
+      final calls = <String>[];
+      final auth = _RecordingAuth(
+        _AppleUser(calls, reauthError: FirebaseAuthException(code: 'user-mismatch')),
+        calls,
+      );
+      final repo = AuthRepository.forTesting(
+        auth: auth,
+        appleCredentialGetter: ({required scopes, nonce}) async => _appleCredential('auth-code-xyz'),
+      );
+
+      await expectLater(
+        repo.deleteCurrentUser(),
+        throwsA(isA<AccountDeletionException>()
+            .having((e) => e.reason, 'reason', AccountDeletionFailure.accountMismatch)),
+      );
+      expect(calls, ['reauthenticate']);
+    });
+
+    test('トークンの無効化に失敗しても、アカウントの削除は続ける', () async {
+      final calls = <String>[];
+      final auth = _RecordingAuth(
+        _AppleUser(calls),
+        calls,
+        revokeError: FirebaseAuthException(code: 'invalid-credential'),
+      );
+      final repo = AuthRepository.forTesting(
+        auth: auth,
+        appleCredentialGetter: ({required scopes, nonce}) async => _appleCredential('auth-code-xyz'),
+      );
+
+      await repo.deleteCurrentUser();
+
+      expect(calls, ['reauthenticate', 'revoke:auth-code-xyz', 'delete']);
+    });
+  });
+}
+
+AuthorizationCredentialAppleID _appleCredential(String authorizationCode) {
+  return AuthorizationCredentialAppleID(
+    userIdentifier: 'apple-user-123',
+    givenName: null,
+    familyName: null,
+    email: null,
+    authorizationCode: authorizationCode,
+    identityToken: 'id-token-abc',
+    state: null,
+  );
+}
+
+/// providerData に入れる、Apple でログインしたことを表す情報。
+/// UserInfo のコンストラクタは @protected なので、implements で用意する。
+class _AppleProviderInfo implements UserInfo {
+  @override
+  String get providerId => 'apple.com';
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// 呼ばれた順番を [calls] に記録する Apple ユーザー。
+///
+/// 本物の Firebase と同じく、直近に再認証していないと削除を
+/// requires-recent-login で拒否する。
+class _AppleUser extends MockUser {
+  _AppleUser(this.calls, {this.reauthError})
+      : super(uid: 'apple-uid', providerData: [_AppleProviderInfo()]);
+
+  final List<String> calls;
+  final FirebaseAuthException? reauthError;
+
+  @override
+  Future<UserCredential> reauthenticateWithCredential(AuthCredential? credential) async {
+    calls.add('reauthenticate');
+    final error = reauthError;
+    if (error != null) throw error;
+    return super.reauthenticateWithCredential(credential);
+  }
+
+  @override
+  Future<void> delete() async {
+    calls.add('delete');
+    if (!calls.contains('reauthenticate')) {
+      throw FirebaseAuthException(code: 'requires-recent-login');
+    }
+  }
+}
+
+/// トークンの無効化を [calls] に記録する FirebaseAuth。
+/// firebase_auth_mocks は revokeTokenWithAuthorizationCode を実装していない。
+class _RecordingAuth extends MockFirebaseAuth {
+  _RecordingAuth(_AppleUser user, this.calls, {this.revokeError})
+      : super(signedIn: true, mockUser: user);
+
+  final List<String> calls;
+  final FirebaseAuthException? revokeError;
+
+  @override
+  Future<void> revokeTokenWithAuthorizationCode(String authorizationCode) async {
+    calls.add('revoke:$authorizationCode');
+    final error = revokeError;
+    if (error != null) throw error;
+  }
 }
