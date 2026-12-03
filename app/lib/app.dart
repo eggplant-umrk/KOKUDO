@@ -15,6 +15,8 @@ import 'screens/map_collection_screen.dart';
 import 'screens/run_history_screen.dart';
 import 'screens/running_screen.dart';
 import 'theme/app_colors.dart';
+import 'utils/run_messages.dart';
+import 'widgets/run_draft_restore.dart';
 
 class KokudoRunApp extends StatelessWidget {
   const KokudoRunApp({super.key});
@@ -196,6 +198,24 @@ class _RootShellState extends State<RootShell> {
   /// 一度「計測」タブを開いたらtrueになり、計測を終えるとfalseに戻る。
   bool _runningMounted = false;
 
+  /// ホーム画面を作り直すためのキー。途中経過を記録に追加したあと、
+  /// ホーム画面が古い進捗を出したままにならないよう、これを変えて読み直させる。
+  int _homeGeneration = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    // 前回の計測が途中で終わっていたら、記録に追加するかを聞く。
+    // ダイアログを出すので、最初の描画が済んでから呼ぶ。
+    WidgetsBinding.instance.addPostFrameCallback((_) => _offerRunDraftRestore());
+  }
+
+  Future<void> _offerRunDraftRestore() async {
+    if (!mounted) return;
+    final recorded = await offerRunDraftRestore(context);
+    if (recorded && mounted) setState(() => _homeGeneration++);
+  }
+
   void _goTo(_Tab tab) {
     if (tab == _tab) return;
     setState(() {
@@ -212,13 +232,11 @@ class _RootShellState extends State<RootShell> {
       _runningMounted = false;
     });
     // 走った分をクラウドにも反映する。失敗しても次回ログイン時に再同期される
-    // ので、ここでは待たない。
-    unawaited(FirestoreSyncRepository.instance.syncNow());
+    // ので、ここでは待たない。記録しなかった(0kmだった)ときは送るものが無い。
+    if (result.recorded) unawaited(FirestoreSyncRepository.instance.syncNow());
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(
-          '${result.distanceKm.toStringAsFixed(2)}km / ${result.caloriesBurned}kcal を記録しました',
-        ),
+        content: Text(runFinishedMessage(result)),
         behavior: SnackBarBehavior.floating,
         duration: const Duration(seconds: 3),
       ),
@@ -303,7 +321,10 @@ class _RootShellState extends State<RootShell> {
       fit: StackFit.expand,
       children: [
         switch (_tab) {
-          _Tab.home => HomeScreen(onStartRunning: () => _goTo(_Tab.running)),
+          _Tab.home => HomeScreen(
+              key: ValueKey('home-$_homeGeneration'),
+              onStartRunning: () => _goTo(_Tab.running),
+            ),
           _Tab.history => const RunHistoryScreen(),
           _Tab.map => const MapCollectionScreen(),
           // 計測画面は下の Offstage 側が持つので、ここは場所だけ空けておく。

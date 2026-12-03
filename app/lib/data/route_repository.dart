@@ -3,6 +3,7 @@ import 'package:sqflite/sqflite.dart';
 
 import '../models/national_route.dart';
 import '../models/route_checkpoint.dart';
+import '../models/run_draft.dart';
 import '../models/run_log.dart';
 import '../models/user_route_progress.dart';
 import 'app_database.dart';
@@ -105,7 +106,32 @@ class RouteRepository {
       await txn.delete('deleted_run_logs', where: 'user_id = ?', whereArgs: [uid]);
       await txn.delete('deleted_run_logs', where: 'user_id = ?', whereArgs: [fallbackUserId]);
       await txn.delete('app_settings', where: 'key = ?', whereArgs: [_activeRouteIdSettingKey]);
+      // 計測の途中経過も、このアカウントのものなので消す。
+      await txn.delete('app_settings', where: 'key = ?', whereArgs: [_runDraftKey(uid)]);
+      await txn.delete('app_settings', where: 'key = ?', whereArgs: [_runDraftKey(fallbackUserId)]);
     });
+  }
+
+  /// 計測の途中経過を保存する app_settings のキー。
+  ///
+  /// ユーザーごとに分ける。同じ端末で別のアカウントにログインし直したとき、
+  /// 他人の途中経過を自分の記録として追加できてしまわないようにするため。
+  static String _runDraftKey(String uid) => 'run_draft:$uid';
+
+  /// 計測の途中経過を端末に保存する(前の途中経過は上書きする)。
+  Future<void> saveRunDraft(RunDraft draft) async {
+    await _setSettingIn(await _db, _runDraftKey(userId), draft.toJson());
+  }
+
+  /// ログイン中のユーザーの、計測の途中経過を読む。無い・壊れているときは null。
+  Future<RunDraft?> loadRunDraft() async {
+    return RunDraft.tryParse(await _getSetting(_runDraftKey(userId)));
+  }
+
+  /// ログイン中のユーザーの、計測の途中経過を消す。
+  Future<void> clearRunDraft() async {
+    final db = await _db;
+    await db.delete('app_settings', where: 'key = ?', whereArgs: [_runDraftKey(userId)]);
   }
 
   Future<void>? _seedFuture;
@@ -617,24 +643,79 @@ class RouteRepository {
   /// isCompleted / completedAt を更新する。
   ///
   /// 戻り値: 新たに完走したかどうかと、完走時に総距離を超えて余った距離を含む [RunRecordResult]。
+  ///
+  /// [recordedAt] は記録日時。省略すると今の時刻になる。
+  ///
+  /// [clearRunDraft] が true なら、ログイン中のユーザーの計測の途中経過を、
+  /// 記録と同じトランザクションで消す。計測画面が走行記録を保存するときに
+  /// 使う。記録と削除を別々に行うと、削除だけ失敗したときに途中経過が
+  /// 残り、次に開いたときに同じ走りをもう一度記録できてしまうため。
   Future<RunRecordResult> recordRun({
     required String routeId,
     required double distanceKm,
     required int durationSeconds,
     required int caloriesBurned,
+    DateTime? recordedAt,
+    bool clearRunDraft = false,
   }) async {
     // getRoute は内部でシード(DBへの書き込み)を行いうるので、
     // トランザクションに入る前に読んでおく。
     final route = await getRoute(routeId);
     final db = await _db;
-    return db.transaction((txn) => _recordRunIn(
-          txn,
-          route: route,
-          routeId: routeId,
-          distanceKm: distanceKm,
-          durationSeconds: durationSeconds,
-          caloriesBurned: caloriesBurned,
-        ));
+    return db.transaction((txn) async {
+      final result = await _recordRunIn(
+        txn,
+        route: route,
+        routeId: routeId,
+        distanceKm: distanceKm,
+        durationSeconds: durationSeconds,
+        caloriesBurned: caloriesBurned,
+        recordedAt: recordedAt,
+      );
+      if (clearRunDraft) {
+        await txn.delete('app_settings', where: 'key = ?', whereArgs: [_runDraftKey(userId)]);
+      }
+      return result;
+    });
+  }
+
+  /// 計測の途中経過([draft])を、走行記録として追加する。
+  ///
+  /// 記録の追加と途中経過の削除は、1つのトランザクションで行う。その中で、
+  /// [draft] と同じ途中経過がまだ残っているかを確かめ、残っていなければ
+  /// 何もしない([RunDraftRecordStatus.alreadyHandled])。これで、
+  /// 「記録に追加」を二重に実行しても(連打・同時の呼び出し・追加の直後の
+  /// 再起動など)、同じ走りが二回記録されることはない。
+  ///
+  /// 記録日時は、途中経過を最後に保存した時刻(実際に走っていた時刻)にする。
+  /// 国道のデータが見つからないときは、記録せずに途中経過を消す
+  /// ([RunDraftRecordStatus.routeMissing])。進捗の積み上げ先が無いため。
+  Future<RunDraftRecordResult> recordRunDraft(RunDraft draft) async {
+    final route = await getRoute(draft.routeId);
+    final db = await _db;
+    final key = _runDraftKey(userId);
+    return db.transaction((txn) async {
+      final rows = await txn.query('app_settings', where: 'key = ?', whereArgs: [key]);
+      final current = rows.isEmpty ? null : RunDraft.tryParse(rows.first['value'] as String?);
+      if (current == null || current.savedAt != draft.savedAt || current.routeId != draft.routeId) {
+        return const RunDraftRecordResult(RunDraftRecordStatus.alreadyHandled);
+      }
+      if (route == null) {
+        await txn.delete('app_settings', where: 'key = ?', whereArgs: [key]);
+        return const RunDraftRecordResult(RunDraftRecordStatus.routeMissing);
+      }
+      final result = await _recordRunIn(
+        txn,
+        route: route,
+        routeId: draft.routeId,
+        distanceKm: draft.distanceKm,
+        durationSeconds: draft.durationSeconds,
+        caloriesBurned: draft.caloriesBurned,
+        recordedAt: draft.savedAt,
+      );
+      await txn.delete('app_settings', where: 'key = ?', whereArgs: [key]);
+      return RunDraftRecordResult(RunDraftRecordStatus.recorded, recordResult: result);
+    });
   }
 
   /// [recordRun] の本体。走行記録の追加と進捗の更新を、渡された
@@ -648,6 +729,7 @@ class RouteRepository {
     required double distanceKm,
     required int durationSeconds,
     required int caloriesBurned,
+    DateTime? recordedAt,
   }) async {
     final now = DateTime.now();
     final logId = 'log_${now.microsecondsSinceEpoch}';
@@ -660,7 +742,7 @@ class RouteRepository {
         distanceKm: distanceKm,
         durationSeconds: durationSeconds,
         caloriesBurned: caloriesBurned.toDouble(),
-        recordedAt: now,
+        recordedAt: recordedAt ?? now,
       ).toMap(),
     );
 
@@ -776,6 +858,29 @@ class RouteRepository {
       updatedAt: DateTime.now(),
     ));
   }
+}
+
+/// [RouteRepository.recordRunDraft] がどうなったか。
+enum RunDraftRecordStatus {
+  /// 走行記録として追加し、途中経過を消した。
+  recorded,
+
+  /// 途中経過がもう無い・別のものに変わっていたので、何もしなかった
+  /// (すでに追加済み、または捨てられた)。
+  alreadyHandled,
+
+  /// 国道のデータが見つからないので、記録せずに途中経過を消した。
+  routeMissing,
+}
+
+/// [RouteRepository.recordRunDraft] の結果。
+class RunDraftRecordResult {
+  const RunDraftRecordResult(this.status, {this.recordResult});
+
+  final RunDraftRecordStatus status;
+
+  /// [RunDraftRecordStatus.recorded] のときの、記録の結果(完走したかなど)。
+  final RunRecordResult? recordResult;
 }
 
 /// [RouteRepository.recordRun] および [RouteRepository.carryOverRemainingDistance] の結果。

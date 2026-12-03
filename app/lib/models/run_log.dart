@@ -52,9 +52,13 @@ class RunResult {
   final int durationSeconds;
   final int caloriesBurned;
 
+  /// 走行記録として保存したか。距離が0kmのときなどは保存しない。
+  final bool recorded;
+
   const RunResult({
     required this.distanceKm,
     required this.durationSeconds,
     required this.caloriesBurned,
+    this.recorded = true,
   });
 }
