@@ -24,11 +24,18 @@ jobs:
         working-directory: app
 
     steps:
-      - uses: actions/checkout@v4
+      # v4 は Node.js 20 で動き、ランナー側で非推奨の警告が出るため v5 にする。
+      - uses: actions/checkout@v5
 
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          # Flutter のバージョンを固定する。固定しないと、stable の更新で
+          # CI だけ挙動が変わる(3.50 で package:flutter/material.dart が
+          # 非推奨になり、analyze が info で失敗するようになった)。
+          # 3.47.7 は main の CI が最後に成功したバージョン。上げるときは
+          # material_ui への移行と pubspec.lock の更新を同じ PR で行う。
+          flutter-version: 3.47.7
           # pub のダウンロードを実行間でキャッシュする。
           cache: true
 
