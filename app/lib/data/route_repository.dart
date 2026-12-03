@@ -398,12 +398,14 @@ class RouteRepository {
     // 行う。途中で失敗したときに、記録だけ変わって進捗がずれたままになら
     // ないようにするため。
     await db.transaction((txn) async {
-      await txn.update(
+      final updated = await txn.update(
         'run_logs',
         updatedLog.toMap(),
         where: 'log_id = ?',
         whereArgs: [oldLog.logId],
       );
+      // 記録がもう無い(別の操作で消えていた、など)なら、進捗も動かさない。
+      if (updated == 0) return;
       final deltaKm = distanceKm - oldLog.distanceKm;
       if (deltaKm != 0) {
         await _adjustProgressIn(txn, route: route, routeId: oldLog.routeId, deltaKm: deltaKm);
@@ -421,7 +423,11 @@ class RouteRepository {
     final db = await _db;
     // 記録の削除・削除の控え・進捗の直しを、1つのトランザクションで行う。
     await db.transaction((txn) async {
-      await txn.delete('run_logs', where: 'log_id = ?', whereArgs: [log.logId]);
+      // 消した行数で「もう消えている記録か」を判定する(0 ならもう無い)。
+      final deleted = await txn.delete('run_logs', where: 'log_id = ?', whereArgs: [log.logId]);
+      // 削除の控えは、もう消えていても書く。クラウドに同じ記録が残っていた
+      // 場合に、次の同期の pull で端末に戻ってこないようにするため。控えは
+      // 同じ log_id なら上書きなので、二回書いても1件のまま。
       await txn.insert(
         'deleted_run_logs',
         {
@@ -431,6 +437,9 @@ class RouteRepository {
         },
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
+      // 進捗は、実際に消したときだけ減らす。もう消えていた(同じ記録を二回
+      // 消そうとした、など)なら、進捗を二回減らさない。
+      if (deleted == 0) return;
       await _adjustProgressIn(txn, route: route, routeId: log.routeId, deltaKm: -log.distanceKm);
     });
   }
