@@ -489,10 +489,9 @@ class RouteRepository {
     return rows.first['value'] as String?;
   }
 
-  Future<void> _setSetting(String key, String value) async {
-    await _setSettingIn(await _db, key, value);
-  }
-
+  /// app_settings に保存する。挑戦路線の書き込みを、引き継ぎと同じ
+  /// トランザクションの中で行うように移したため、[DatabaseExecutor] を
+  /// 受け取るこの形だけを残している(以前の _setSetting は使われなくなった)。
   Future<void> _setSettingIn(DatabaseExecutor executor, String key, String value) async {
     await executor.insert(
       'app_settings',
