@@ -2,8 +2,9 @@ rules_version = '2';
 
 // KOKUDO の Firestore セキュリティルール(リリース前修正項目 2-4)。
 //
-// データは users/{uid}/progress/{routeId} と users/{uid}/runLogs/{logId} の
-// 2つのサブコレクションだけ(FirestoreSyncRepository 参照)。
+// データは users/{uid}/progress/{routeId}、users/{uid}/runLogs/{logId}、
+// users/{uid}/deletedRunLogs/{logId}(削除の控え。同期の作り直しで追加)の
+// 3つのサブコレクションだけ(FirestoreSyncRepository 参照)。
 // ルールは「ログイン済みで、かつ自分の uid 配下だけ読み書きできる」の1点。
 // それ以外の場所は誰も読み書きできない。
 //
@@ -34,16 +35,51 @@ service cloud.firestore {
         && data.current_distance_km >= 0;
     }
 
+    // 同期の時刻(UTC の ISO 8601。例: 2026-12-01T00:00:00.000Z)。
+    function isTimestampString(value) {
+      return value is string && value.size() <= 40;
+    }
+
+    // [key] が無い(古いアプリの書き込み)か、時刻の文字列であること。
+    function isOptionalTimestamp(data, key) {
+      return !(key in data) || isTimestampString(data[key]);
+    }
+
+    // [key] が無いか、null か、時刻の文字列であること。
+    function isOptionalNullableTimestamp(data, key) {
+      return !(key in data) || data[key] == null || isTimestampString(data[key]);
+    }
+
+    // [key] が無いか、真偽値であること。
+    function isOptionalBool(data, key) {
+      return !(key in data) || data[key] is bool;
+    }
+
+    // 走行記録。同期の作り直し(docs/sync-redesign.md)で、updated_at・
+    // is_adjustment・adjustment_completed_at を足した。hasOnly なので、
+    // これらが無い古いアプリ(1.0.0 / 1.0.1)の書き込みも、これまでどおり通る。
     function isValidRunLog(data) {
       return data.keys().hasOnly([
           'log_id', 'user_id', 'route_id', 'distance_km', 'duration_seconds',
           'calories_burned', 'recorded_at',
+          'updated_at', 'is_adjustment', 'adjustment_completed_at',
         ])
         && isShortString(data.route_id)
         && data.distance_km is number
         && data.distance_km >= 0
         && data.duration_seconds is number
-        && data.duration_seconds >= 0;
+        && data.duration_seconds >= 0
+        && isOptionalTimestamp(data, 'updated_at')
+        && isOptionalBool(data, 'is_adjustment')
+        && isOptionalNullableTimestamp(data, 'adjustment_completed_at');
+    }
+
+    // 削除の控え(同期の作り直しで追加)。記録を消したという事実を残し、
+    // 古いアプリなどが記録を書き戻しても、消えたものとして扱うために使う。
+    function isValidDeletedRunLog(data) {
+      return data.keys().hasOnly(['log_id', 'user_id', 'deleted_at'])
+        && data.keys().hasAll(['log_id', 'user_id', 'deleted_at'])
+        && isTimestampString(data.deleted_at);
     }
 
     match /users/{uid} {
@@ -65,6 +101,15 @@ service cloud.firestore {
         allow read, delete: if isOwner(uid);
         allow create, update: if isOwner(uid)
           && isValidRunLog(request.resource.data)
+          && request.resource.data.user_id == uid
+          && request.resource.data.log_id == logId;
+      }
+
+      // 削除の控え。delete は、アカウント削除でまとめて消すときに使う。
+      match /deletedRunLogs/{logId} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid)
+          && isValidDeletedRunLog(request.resource.data)
           && request.resource.data.user_id == uid
           && request.resource.data.log_id == logId;
       }
