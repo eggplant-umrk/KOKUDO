@@ -9,6 +9,7 @@ import '../models/national_route.dart';
 import '../models/route_checkpoint.dart';
 import '../models/user_route_progress.dart';
 import '../theme/app_colors.dart';
+import '../utils/calories.dart';
 import '../utils/distance_input.dart';
 import '../utils/pace_utils.dart';
 import '../widgets/completion_celebration.dart';
@@ -174,7 +175,7 @@ class _HomeScreenState extends State<HomeScreen> {
     );
     if (result == null || result.distanceKm <= 0 || !mounted) return;
 
-    final caloriesBurned = (result.distanceKm * 62).round();
+    final caloriesBurned = estimateCaloriesKcal(result.distanceKm);
     final recordResult = await _repo.recordRun(
       routeId: routeId,
       distanceKm: result.distanceKm,

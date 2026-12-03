@@ -8,7 +8,9 @@ import '../data/route_repository.dart';
 import '../models/national_route.dart';
 import '../models/run_log.dart';
 import '../theme/app_colors.dart';
+import '../utils/distance_input.dart';
 import '../utils/pace_utils.dart';
+import '../utils/run_log_edit.dart';
 import '../widgets/gradient_button.dart';
 import '../widgets/load_error_view.dart';
 import '../widgets/route_sign_badge.dart';
@@ -147,11 +149,24 @@ class _RunHistoryScreenState extends State<RunHistoryScreen> {
     }
 
     if (result.distanceKm <= 0) return;
+    // 距離も時間も変えていなければ、何も書き換えない(同期も呼ばない)。
+    if (result.distanceKm == log.distanceKm && result.durationSeconds == log.durationSeconds) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('変更はありませんでした')),
+      );
+      return;
+    }
     await _repo.updateRunLog(
       oldLog: log,
       distanceKm: result.distanceKm,
       durationSeconds: result.durationSeconds,
-      caloriesBurned: log.caloriesBurned ?? 0,
+      // 距離を変えたらカロリーも計算し直す(変えていなければ元の値を残す)。
+      caloriesBurned: RunLogEdit.resolveCalories(
+        originalKm: log.distanceKm,
+        originalCalories: log.caloriesBurned,
+        newKm: result.distanceKm,
+      ),
     );
     unawaited(FirestoreSyncRepository.instance.syncNow());
     if (!mounted) return;
@@ -549,21 +564,11 @@ class _EditRunLogSheetState extends State<_EditRunLogSheet> {
   void initState() {
     super.initState();
     final log = widget.log;
-    _distanceController = TextEditingController(text: _formatInputDistance(log.distanceKm));
+    _distanceController = TextEditingController(text: RunLogEdit.formatDistanceForInput(log.distanceKm));
     final minutes = log.durationSeconds ~/ 60;
     final seconds = log.durationSeconds % 60;
     _minutesController = TextEditingController(text: minutes > 0 ? '$minutes' : '');
     _secondsController = TextEditingController(text: seconds > 0 ? '$seconds' : '');
-  }
-
-  // 距離の初期値表示用: 末尾の不要な0を削る(例: "5.20" → "5.2", "5.00" → "5")。
-  static String _formatInputDistance(double km) {
-    var s = km.toStringAsFixed(2);
-    if (s.contains('.')) {
-      s = s.replaceFirst(RegExp(r'0+$'), '');
-      s = s.replaceFirst(RegExp(r'\.$'), '');
-    }
-    return s;
   }
 
   @override
@@ -576,7 +581,12 @@ class _EditRunLogSheetState extends State<_EditRunLogSheet> {
 
   void _submit() {
     if (!_formKey.currentState!.validate()) return;
-    final distanceKm = double.parse(_distanceController.text.replaceAll(',', '.'));
+    // 距離を変えていなければ、入力欄に出した丸めた値ではなく元の距離を返す。
+    // validate を通っているので、ここで読めないことは無い。
+    final distanceKm = RunLogEdit.resolveDistanceKm(
+      originalKm: widget.log.distanceKm,
+      input: _distanceController.text,
+    )!;
     final minutes = int.tryParse(_minutesController.text.trim()) ?? 0;
     final seconds = int.tryParse(_secondsController.text.trim()) ?? 0;
     final durationSeconds = minutes * 60 + seconds;
@@ -646,18 +656,15 @@ class _EditRunLogSheetState extends State<_EditRunLogSheet> {
                 controller: _distanceController,
                 autofocus: true,
                 keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]'))],
+                // 手入力の追加(home_screen.dart)と同じ読み方・検証にする
+                // (「1,000」を 1.0km と読まない、全角の数字も受け付ける)。
+                inputFormatters: [DistanceInputFormatter()],
                 decoration: InputDecoration(
                   hintText: '例: 5.2',
                   suffixText: 'km',
                   border: OutlineInputBorder(borderRadius: BorderRadius.circular(AppColors.radiusSm)),
                 ),
-                validator: (value) {
-                  final parsed = double.tryParse((value ?? '').trim().replaceAll(',', '.'));
-                  if (parsed == null || parsed <= 0) return '正しい距離を入力してください';
-                  if (parsed > 500) return '一度に追加できる距離が大きすぎます';
-                  return null;
-                },
+                validator: DistanceInput.validate,
               ),
               const SizedBox(height: 16),
               const Text(

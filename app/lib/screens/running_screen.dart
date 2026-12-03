@@ -12,6 +12,7 @@ import '../models/route_checkpoint.dart';
 import '../models/run_draft.dart';
 import '../models/run_log.dart';
 import '../theme/app_colors.dart';
+import '../utils/calories.dart';
 import '../utils/pace_utils.dart';
 import '../utils/run_clock.dart';
 import '../utils/run_distance_tracker.dart';
@@ -485,7 +486,7 @@ class _RunningScreenState extends State<RunningScreen>
     // 記録と画面表示で1秒ずれないよう、ここで一度だけ確定させる。
     final durationSeconds = _durationSeconds;
     final distanceKm = _distanceKm;
-    final caloriesBurned = (distanceKm * 62).round();
+    final caloriesBurned = estimateCaloriesKcal(distanceKm);
 
     // 書き込み中の途中経過があれば、終わるのを待ってから記録する(0kmで
     // 途中経過を消すときも同じ)。_finishing を立てたので、ここから先に
@@ -623,7 +624,7 @@ class _RunningScreenState extends State<RunningScreen>
     }
 
     final route = _route!;
-    final caloriesBurned = (_distanceKm * 62).round();
+    final caloriesBurned = estimateCaloriesKcal(_distanceKm);
     final currentAbsoluteKm = _startDistanceKm + _distanceKm;
 
     RouteCheckpoint? nextCheckpoint;
