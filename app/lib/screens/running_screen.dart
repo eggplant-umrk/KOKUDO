@@ -739,13 +739,26 @@ class _RunningScreenState extends State<RunningScreen>
   }
 
   Widget _buildRunMain() {
+    // 端末の文字サイズを大きくしている・画面が小さいときに、96pt の距離などが
+    // 入りきらずにはみ出していた。入りきらないときだけ、まとめて縮めて表示する
+    // (入りきるときは今までどおりの大きさ)。
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 24),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
+      child: Center(
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: _buildRunMainContent(),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildRunMainContent() {
+    return Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
           Row(
-            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.baseline,
             textBaseline: TextBaseline.alphabetic,
             children: [
@@ -784,7 +797,6 @@ class _RunningScreenState extends State<RunningScreen>
             ),
           ],
         ],
-      ),
     );
   }
 
@@ -895,17 +907,22 @@ class _RunningScreenState extends State<RunningScreen>
             ),
           );
         },
-        child: const Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text('終了', style: TextStyle(color: AppColors.danger, fontWeight: FontWeight.w900, fontSize: 15)),
-            SizedBox(height: 2),
-            Text(
-              '長押しで確定',
-              style: TextStyle(color: AppColors.danger, fontWeight: FontWeight.w600, fontSize: 11),
-            ),
-          ],
+        // 高さ76に2行を入れているので、文字サイズが大きいと入りきらない
+        // (3倍で 45+2+33=80)。入りきらないときだけ縮める。
+        child: const FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text('終了', style: TextStyle(color: AppColors.danger, fontWeight: FontWeight.w900, fontSize: 15)),
+              SizedBox(height: 2),
+              Text(
+                '長押しで確定',
+                style: TextStyle(color: AppColors.danger, fontWeight: FontWeight.w600, fontSize: 11),
+              ),
+            ],
+          ),
         ),
       ),
     );

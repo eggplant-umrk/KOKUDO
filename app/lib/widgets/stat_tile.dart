@@ -46,10 +46,18 @@ class StatTile extends StatelessWidget {
             style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: labelColor),
           ),
           SizedBox(height: centered ? 2 : 4),
-          Text(
-            value,
-            textAlign: centered ? TextAlign.center : TextAlign.start,
-            style: TextStyle(fontSize: valueFontSize, fontWeight: FontWeight.w900, color: valueColor),
+          // 文字サイズを大きくしている・タイルが狭いときに、数値(「6'30"」
+          // 「1234 kcal」など)が入りきらずにはみ出していた。入りきらない
+          // ときだけ縮めて1行で出す(入りきるときは今までどおりの大きさ)。
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: centered ? Alignment.center : Alignment.centerLeft,
+            child: Text(
+              value,
+              maxLines: 1,
+              textAlign: centered ? TextAlign.center : TextAlign.start,
+              style: TextStyle(fontSize: valueFontSize, fontWeight: FontWeight.w900, color: valueColor),
+            ),
           ),
         ],
       ),
