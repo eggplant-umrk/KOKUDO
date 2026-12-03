@@ -16,6 +16,7 @@ import 'screens/run_history_screen.dart';
 import 'screens/running_screen.dart';
 import 'theme/app_colors.dart';
 import 'utils/run_messages.dart';
+import 'widgets/lazy_offstage_tab.dart';
 import 'widgets/run_draft_restore.dart';
 
 class KokudoRunApp extends StatelessWidget {
@@ -326,10 +327,18 @@ class _RootShellState extends State<RootShell> {
               onStartRunning: () => _goTo(_Tab.running),
             ),
           _Tab.history => const RunHistoryScreen(),
-          _Tab.map => const MapCollectionScreen(),
-          // 計測画面は下の Offstage 側が持つので、ここは場所だけ空けておく。
-          _Tab.running => const SizedBox.shrink(),
+          // 地図と計測画面は下の退避側が持つので、ここは場所だけ空けておく。
+          _Tab.map || _Tab.running => const SizedBox.shrink(),
         },
+        // 地図は、初めて開いたときに作り、そのあとは別のタブに移っても残す。
+        // 以前はタブを開くたびに作り直していて、MapLibre の初期化と国道の線の
+        // 描き直しが毎回走っていた。再表示のときは、地図はそのままで進捗だけ
+        // 読み直す(MapCollectionScreen の isActive)。
+        LazyOffstageTab(
+          key: const ValueKey('map-screen'),
+          active: _tab == _Tab.map,
+          builder: (context, active) => MapCollectionScreen(isActive: active),
+        ),
         if (_runningMounted)
           Offstage(
             key: const ValueKey('running-screen'),

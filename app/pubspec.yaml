@@ -71,6 +71,10 @@ dev_dependencies:
   # 接続せずにテストするためのモック。firebase_auth ^6.x に対応。
   firebase_auth_mocks: ^0.15.2
 
+  # 計測画面のテストで、位置情報の取得(geolocator)を偽物に差し替えるため。
+  # アプリ本体は geolocator を通して使っており、版は geolocator に合わせる。
+  geolocator_platform_interface: ^4.3.0
+
   # widget_test.dart用: flutter test のVM環境にはsqfliteのプラットフォーム
   # チャンネル実装が無いため、FFI版のSQLite実装に差し替えてテストを通す。
   sqflite_common_ffi: ^2.4.3
