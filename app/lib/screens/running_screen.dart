@@ -96,6 +96,14 @@ class _RunningScreenState extends State<RunningScreen>
   /// 最後に途中経過を保存した時刻([_clock] の値)。
   Duration? _lastDraftSavedAt;
 
+  /// 書き込み中の途中経過(最後に始めた書き込み。前の書き込みにつないである)。
+  ///
+  /// [_finish] は、記録を保存する前にこれを待つ。書き込み中の途中経過が、
+  /// 記録のトランザクション(途中経過を消す)より後に書き込まれると、
+  /// 保存し終えた走りの途中経過が復活し、次に開いたときに二重に記録できて
+  /// しまうため。sqflite が受け付けた順に処理することには頼らない。
+  Future<void>? _pendingDraftWrite;
+
   /// 走行記録として保存し終えた。これ以降は途中経過を保存しない
   /// (保存し終えたあとに途中経過が残ると、次に開いたときに二重に
   /// 記録できてしまうため)。
@@ -197,20 +205,47 @@ class _RunningScreenState extends State<RunningScreen>
   /// 途中経過の書き込みが割り込むと(保存中にアプリが裏に回ったときなど)、
   /// 保存し終えた走りの途中経過が残り、次に開いたときに二重に記録できて
   /// しまう。保存に失敗したときだけ、[force] で残す。
-  Future<void> _saveDraft({bool force = false}) async {
+  ///
+  /// 書き込みは [_pendingDraftWrite] に順につなぎ、前の書き込みが終わって
+  /// から次を始める。[_finish] は記録を保存する前にこれを待つ。
+  Future<void> _saveDraft({bool force = false}) {
     final routeId = _routeId;
     final startedWallAt = _startedWallAt;
-    if (!_hasStarted || _runSaved || routeId == null || startedWallAt == null) return;
-    if (_finishing && !force) return;
+    if (!_hasStarted || _runSaved || routeId == null || startedWallAt == null) {
+      return Future<void>.value();
+    }
+    if (_finishing && !force) return Future<void>.value();
     _lastDraftSavedAt = _clock.now;
+    // 書き込む値は、呼ばれた時点のものに決めておく。
+    final draft = RunDraft(
+      routeId: routeId,
+      distanceKm: _distanceKm,
+      durationSeconds: _durationSeconds,
+      startedAt: startedWallAt,
+      savedAt: DateTime.now(),
+    );
+    final write = _writeDraft(draft, after: _pendingDraftWrite);
+    _pendingDraftWrite = write;
+    return write;
+  }
+
+  /// [draft] を端末に書き込む。[after] があれば、その書き込みが終わってから
+  /// 書き込む。
+  ///
+  /// この Future は失敗で終わらない。前の書き込みの失敗も、この書き込みの
+  /// 失敗もここで捕まえる。失敗した Future が [_pendingDraftWrite] に残ると、
+  /// 次の書き込みや [_finish] の await に例外が伝わり、終了処理が止まって
+  /// しまうため。
+  Future<void> _writeDraft(RunDraft draft, {Future<void>? after}) async {
+    if (after != null) {
+      try {
+        await after;
+      } catch (_) {
+        // 前の書き込みの失敗は、その書き込みの側で記録済み。ここでは次へ進む。
+      }
+    }
     try {
-      await _repo.saveRunDraft(RunDraft(
-        routeId: routeId,
-        distanceKm: _distanceKm,
-        durationSeconds: _durationSeconds,
-        startedAt: startedWallAt,
-        savedAt: DateTime.now(),
-      ));
+      await _repo.saveRunDraft(draft);
     } catch (e) {
       debugPrint('RunningScreen: 途中経過を保存できませんでした: $e');
     }
@@ -437,6 +472,8 @@ class _RunningScreenState extends State<RunningScreen>
     _timer?.cancel();
     // 保存している間に経過時間が進まないよう、時計を止める。保存に失敗して
     // 計測画面に戻るときは、一時停止の状態から再開できる。
+    // 一時停止中に終了した場合も呼んでよい(RunClock.pause は、止まっている
+    // ときは何もせず、止めた時刻も変えない)。
     _clock.pause();
     // 購読を止めるとフォアグラウンドサービスも終了し、常駐通知が消える。
     _positionSub?.cancel();
@@ -447,6 +484,12 @@ class _RunningScreenState extends State<RunningScreen>
     final durationSeconds = _durationSeconds;
     final distanceKm = _distanceKm;
     final caloriesBurned = (distanceKm * 62).round();
+
+    // 書き込み中の途中経過があれば、終わるのを待ってから記録する(0kmで
+    // 途中経過を消すときも同じ)。_finishing を立てたので、ここから先に
+    // 新しい途中経過の書き込みが始まることは無い。
+    final pendingDraftWrite = _pendingDraftWrite;
+    if (pendingDraftWrite != null) await pendingDraftWrite;
 
     RunRecordResult? recordResult;
     if (routeId != null && distanceKm > 0) {
