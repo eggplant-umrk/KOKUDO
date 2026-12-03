@@ -16,7 +16,7 @@ enum AccountDeletionFailure {
   /// ログアウト→再ログインしてからやり直してもらう。
   reauthUnavailable,
 
-  /// 再認証で、ログイン中のものとは別のGoogleアカウントが選ばれた。
+  /// 再認証で、ログイン中のものとは別のアカウントが選ばれた。
   accountMismatch,
 
   /// 時間内に終わらなかった(通信不良など)。
