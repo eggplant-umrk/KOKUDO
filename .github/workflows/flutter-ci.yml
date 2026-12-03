@@ -39,8 +39,14 @@ jobs:
           # pub のダウンロードを実行間でキャッシュする。
           cache: true
 
+      # --enforce-lockfile: pubspec.lock と違う版になる(lock を書き換える
+      # 必要がある)ときや、取ってきたパッケージの sha256 が lock と合わない
+      # ときは、書き換えずに失敗させる。以前は CI が毎回 lock を黙って
+      # 書き換えてから動いていて、リポジトリの lock と実際に使われる版が
+      # ずれていることに気づけなかった。lock を変えたいときは、手元で
+      # (CI と同じ Flutter で) flutter pub get をして、lock ごとコミットする。
       - name: flutter pub get
-        run: flutter pub get
+        run: flutter pub get --enforce-lockfile
 
       - name: flutter analyze
         run: flutter analyze
