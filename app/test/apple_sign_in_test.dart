@@ -230,6 +230,11 @@ class _AppleProviderInfo implements UserInfo {
 ///
 /// 本物の Firebase と同じく、直近に再認証していないと削除を
 /// requires-recent-login で拒否する。
+///
+/// このクラスのフィールドはすべて final だが、親の MockUser が final でない
+/// フィールドを持つため must_be_immutable が出る(MockUser 自身も同じ理由で
+/// ファイル全体に ignore を付けている)。
+// ignore: must_be_immutable
 class _AppleUser extends MockUser {
   _AppleUser(this.calls, {this.reauthError})
       : super(uid: 'apple-uid', providerData: [_AppleProviderInfo()]);

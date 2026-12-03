@@ -301,8 +301,8 @@ class AuthRepository {
       throw const AccountDeletionException(AccountDeletionFailure.reauthCancelled);
     }
     return AppleReauthCredential._(
-      oauthCredential: appleResult.oauthCredential,
-      authorizationCode: appleResult.appleId.authorizationCode,
+      appleResult.oauthCredential,
+      appleResult.appleId.authorizationCode,
     );
   }
 
@@ -372,11 +372,7 @@ class AuthRepository {
 /// 中身は [AuthRepository] だけが使う。authorizationCode は Apple の仕様で
 /// 5分ほどで使えなくなるので、取ったらすぐに削除へ進む。
 class AppleReauthCredential {
-  const AppleReauthCredential._({
-    required OAuthCredential oauthCredential,
-    required String authorizationCode,
-  })  : _oauthCredential = oauthCredential,
-        _authorizationCode = authorizationCode;
+  const AppleReauthCredential._(this._oauthCredential, this._authorizationCode);
 
   final OAuthCredential _oauthCredential;
   final String _authorizationCode;
