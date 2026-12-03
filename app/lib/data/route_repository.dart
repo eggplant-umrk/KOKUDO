@@ -6,6 +6,7 @@ import '../models/route_checkpoint.dart';
 import '../models/run_draft.dart';
 import '../models/run_log.dart';
 import '../models/user_route_progress.dart';
+import '../utils/calories.dart';
 import 'app_database.dart';
 import 'auth_repository.dart';
 import 'route_catalog.dart';
@@ -380,6 +381,9 @@ class RouteRepository {
     required int durationSeconds,
     required double caloriesBurned,
   }) async {
+    // getRoute は内部でシード(DBへの書き込み)を行いうるので、
+    // トランザクションに入る前に読んでおく。
+    final route = await getRoute(oldLog.routeId);
     final db = await _db;
     final updatedLog = RunLog(
       logId: oldLog.logId,
@@ -390,17 +394,21 @@ class RouteRepository {
       caloriesBurned: caloriesBurned,
       recordedAt: oldLog.recordedAt,
     );
-    await db.update(
-      'run_logs',
-      updatedLog.toMap(),
-      where: 'log_id = ?',
-      whereArgs: [oldLog.logId],
-    );
-
-    final deltaKm = distanceKm - oldLog.distanceKm;
-    if (deltaKm != 0) {
-      await _adjustProgress(oldLog.routeId, deltaKm);
-    }
+    // 記録の更新と、進捗(距離と完走の判定)の直しを、1つのトランザクションで
+    // 行う。途中で失敗したときに、記録だけ変わって進捗がずれたままになら
+    // ないようにするため。
+    await db.transaction((txn) async {
+      await txn.update(
+        'run_logs',
+        updatedLog.toMap(),
+        where: 'log_id = ?',
+        whereArgs: [oldLog.logId],
+      );
+      final deltaKm = distanceKm - oldLog.distanceKm;
+      if (deltaKm != 0) {
+        await _adjustProgressIn(txn, route: route, routeId: oldLog.routeId, deltaKm: deltaKm);
+      }
+    });
   }
 
   /// 走行記録を削除する。対象路線の進捗からもその分の距離を差し引く。
@@ -408,7 +416,10 @@ class RouteRepository {
   /// 「消した」という控えを deleted_run_logs に残す。これが無いと、次の
   /// 同期の pull でクラウドに残っている同じ記録がローカルへ戻ってくる。
   Future<void> deleteRunLog(RunLog log) async {
+    // getRoute はトランザクションの外で読む(updateRunLog と同じ理由)。
+    final route = await getRoute(log.routeId);
     final db = await _db;
+    // 記録の削除・削除の控え・進捗の直しを、1つのトランザクションで行う。
     await db.transaction((txn) async {
       await txn.delete('run_logs', where: 'log_id = ?', whereArgs: [log.logId]);
       await txn.insert(
@@ -420,8 +431,8 @@ class RouteRepository {
         },
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
+      await _adjustProgressIn(txn, route: route, routeId: log.routeId, deltaKm: -log.distanceKm);
     });
-    await _adjustProgress(log.routeId, -log.distanceKm);
   }
 
   /// まだクラウドへ伝えていない「削除した走行記録」のID。
@@ -451,17 +462,29 @@ class RouteRepository {
 
   /// [routeId]の進捗(currentDistanceKm)に[deltaKm]を加算し、完走判定を
   /// 再評価する。編集・削除どちらも記録の増減として扱えるよう共通化したもの。
-  Future<void> _adjustProgress(String routeId, double deltaKm) async {
-    final existing = await getProgress(routeId);
+  ///
+  /// 記録の更新・削除と同じトランザクションで呼ぶため、[DatabaseExecutor] を
+  /// 受け取る。[route] は呼び出し側でトランザクションの外で読んでおく。
+  ///
+  /// 加算した結果が総距離に届かなくなったら、未完走に戻す(完走日も消す)。
+  /// 注意: 完走した時点で進捗は総距離で止めているので、記録の合計が総距離を
+  /// 超えていた場合でも、減らした分だけ総距離を下回って未完走に戻る
+  /// (レビューで既知の制限。進捗を記録の合計から計算し直す作業で直す)。
+  Future<void> _adjustProgressIn(
+    DatabaseExecutor executor, {
+    required NationalRoute? route,
+    required String routeId,
+    required double deltaKm,
+  }) async {
+    final existing = await _queryProgress(executor, routeId);
     if (existing == null) return;
 
-    final route = await getRoute(routeId);
     final rawDistance = existing.currentDistanceKm + deltaKm;
     final newDistance = rawDistance < 0 ? 0.0 : rawDistance;
     final totalKm = route?.totalDistanceKm ?? 0;
     final isCompleted = totalKm > 0 && newDistance >= totalKm;
 
-    await saveProgress(UserRouteProgress(
+    await _saveProgressIn(executor, UserRouteProgress(
       userId: existing.userId,
       routeId: existing.routeId,
       currentDistanceKm: isCompleted ? totalKm : newDistance,
@@ -814,7 +837,7 @@ class RouteRepository {
       final usedKm = (originalKm - remainingKm) > 0 ? (originalKm - remainingKm) : 0.0;
       final ratio = originalKm > 0 ? (usedKm / originalKm).clamp(0.0, 1.0) : 1.0;
       final usedDuration = (sourceLog.durationSeconds * ratio).round();
-      final originalCalories = sourceLog.caloriesBurned ?? (originalKm * 62);
+      final originalCalories = sourceLog.caloriesBurned ?? estimateCaloriesKcal(originalKm).toDouble();
       final usedCalories = originalCalories * ratio;
 
       final carryDuration = sourceLog.durationSeconds - usedDuration;

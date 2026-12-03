@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import '../utils/calories.dart';
+
 /// 計測中の途中経過。
 ///
 /// 計測中に定期的に端末へ保存しておき、アプリが強制終了されたり電池が
@@ -29,8 +31,8 @@ class RunDraft {
   /// 最後に保存した時刻。記録として追加するときの記録日時に使う。
   final DateTime savedAt;
 
-  /// 消費カロリーの推定値。計測画面と同じ式(1kmあたり62kcal)。
-  int get caloriesBurned => (distanceKm * 62).round();
+  /// 消費カロリーの推定値。計測画面と同じ [estimateCaloriesKcal] で出す。
+  int get caloriesBurned => estimateCaloriesKcal(distanceKm);
 
   String toJson() => jsonEncode({
         'route_id': routeId,
