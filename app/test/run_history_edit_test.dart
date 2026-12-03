@@ -196,11 +196,17 @@ void main() {
       await _pumpUntil(tester, () => distanceIcon.evaluate().isNotEmpty);
       await tester.pumpAndSettle();
 
+      // テストの画面(800×600)では、カードがカレンダーの下の画面外にあるので、
+      // スクロールして見える位置に出してからタップする。
+      await tester.ensureVisible(distanceIcon.first);
+      await tester.pumpAndSettle();
       await tester.tap(distanceIcon.first);
       await tester.pumpAndSettle();
       // 入力欄には丸めた値が出ている
       expect(find.text('5.25'), findsOneWidget);
 
+      await tester.ensureVisible(find.text('保存する'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('保存する'));
       await tester.pumpAndSettle();
 
