@@ -127,20 +127,35 @@ class MigrationAdjustment {
 /// 調整の記録を作るのは、これまでの進捗が記録の合計よりこれ以上大きいとき(km)。
 const double minMigrationAdjustmentKm = 0.01;
 
-/// デモのデータ(2026年9月24日より前の版で、初回起動時に入れていたもの)の、
-/// 国道ごとの進捗の距離。この値とちょうど同じ進捗は、デモのデータとみなして、
-/// 調整の記録を作らない(作ると、デモの距離が本物の距離になってしまうため)。
-const Map<String, double> demoProgressSignatureKm = {
+/// デモのデータ(2026年9月24日の 4795eef より前の版で、初回起動時に入れて
+/// いたもの。mock_data.dart)の走行記録の ID。
+///
+/// その人の記録にこれがあれば、デモのデータが入った端末(またはそこから
+/// 同期した端末)とみなす。
+const Set<String> demoRunLogIds = {'log_001', 'log_002', 'log_003', 'log_004'};
+
+/// デモのデータで、記録の裏付けのない進捗の距離(km)。国道ごとに
+/// 「デモの進捗 − デモの記録の合計」。
+///
+/// | 国道 | デモの進捗 | デモの記録 | 差 |
+/// |---|---|---|---|
+/// | 1 | 42.5 | 5.24 + 8.1 + 7.4 = 20.74 | 21.76 |
+/// | 174 | 0.187 | なし | 0.187 |
+/// | 130 | 0.5 | なし | 0.5 |
+/// | 134 | 0 | 6.3 | -6.3 |
+/// | 292・4 | 0 | なし | 0 |
+///
+/// デモの記録を消した人でも、消したときに進捗も同じだけ減っているので、
+/// この差は変わらない。
+const Map<String, double> demoUnbackedProgressKm = {
+  '1': 42.5 - (5.24 + 8.1 + 7.4),
   '174': 0.187,
   '130': 0.5,
-  '1': 42.5,
+  '134': -6.3,
 };
 
-/// [routeId] の進捗の距離 [storedKm] が、デモのデータのものか。
-bool looksLikeDemoProgress({required String routeId, required double storedKm}) {
-  final demoKm = demoProgressSignatureKm[routeId];
-  return demoKm != null && (storedKm - demoKm).abs() < 1e-9;
-}
+/// その人の記録の ID([logIds])に、デモのデータの記録があるか。
+bool hasDemoRunLogs(Iterable<String> logIds) => logIds.any(demoRunLogIds.contains);
 
 /// 移行の前の進捗が、記録の合計より大きい国道について、差の分の調整の
 /// 記録を計画する。作る必要がなければ null。
@@ -149,6 +164,11 @@ bool looksLikeDemoProgress({required String routeId, required double storedKm}) 
 /// - [facts]: その国道の記録(削除したもの・調整の記録は含めない)
 /// - [startedAt]: 挑戦を始めた日(記録が1件も無いときの記録日時に使う)
 /// - [storedCompletedAt]: これまで完走していたなら、その完走日
+/// - [hasDemoData]: その人の記録にデモの記録があるか([hasDemoRunLogs])。
+///   あれば、差からデモの裏付けのない距離([demoUnbackedProgressKm])を除く。
+///   デモの距離が、調整の記録として本物の距離にならないようにするため。
+///   デモが入ったあとに走った人も、走った分は記録と進捗の両方に入るので、
+///   差には残らない
 RouteProgressAdjustmentPlan planMigrationAdjustment({
   required String uid,
   required String routeId,
@@ -156,46 +176,41 @@ RouteProgressAdjustmentPlan planMigrationAdjustment({
   required List<RunFact> facts,
   required DateTime startedAt,
   DateTime? storedCompletedAt,
+  bool hasDemoData = false,
 }) {
-  if (looksLikeDemoProgress(routeId: routeId, storedKm: storedKm)) {
-    return const RouteProgressAdjustmentPlan.skippedAsDemo();
-  }
   final runKm = facts.fold<double>(0, (sum, f) => sum + f.distanceKm);
-  final diff = storedKm - runKm;
+  final demoKm = hasDemoData ? (demoUnbackedProgressKm[routeId] ?? 0) : 0.0;
+  final diff = storedKm - runKm - demoKm;
   if (diff < minMigrationAdjustmentKm) {
-    return const RouteProgressAdjustmentPlan.notNeeded();
+    return RouteProgressAdjustmentPlan.notNeeded(demoExcludedKm: demoKm);
   }
   final oldest = facts.isEmpty
       ? null
       : facts.map((f) => f.recordedAt).reduce((a, b) => a.isBefore(b) ? a : b);
-  return RouteProgressAdjustmentPlan.create(MigrationAdjustment(
-    logId: migrationAdjustmentLogId(uid: uid, routeId: routeId),
-    routeId: routeId,
-    distanceKm: diff,
-    // いちばん古い記録より1秒前にする(日時の順で最初に数えるため)。
-    recordedAt: oldest == null ? startedAt : oldest.subtract(const Duration(seconds: 1)),
-    completedAt: storedCompletedAt,
-  ));
+  return RouteProgressAdjustmentPlan.create(
+    MigrationAdjustment(
+      logId: migrationAdjustmentLogId(uid: uid, routeId: routeId),
+      routeId: routeId,
+      distanceKm: diff,
+      // いちばん古い記録より1秒前にする(日時の順で最初に数えるため)。
+      recordedAt: oldest == null ? startedAt : oldest.subtract(const Duration(seconds: 1)),
+      completedAt: storedCompletedAt,
+    ),
+    demoExcludedKm: demoKm,
+  );
 }
 
 /// [planMigrationAdjustment] の結果。
 class RouteProgressAdjustmentPlan {
-  const RouteProgressAdjustmentPlan.create(MigrationAdjustment this.adjustment)
-      : skippedAsDemo = false;
+  const RouteProgressAdjustmentPlan.create(MigrationAdjustment this.adjustment, {this.demoExcludedKm = 0});
 
-  const RouteProgressAdjustmentPlan.notNeeded()
-      : adjustment = null,
-        skippedAsDemo = false;
-
-  const RouteProgressAdjustmentPlan.skippedAsDemo()
-      : adjustment = null,
-        skippedAsDemo = true;
+  const RouteProgressAdjustmentPlan.notNeeded({this.demoExcludedKm = 0}) : adjustment = null;
 
   /// 作る調整の記録。作らないときは null。
   final MigrationAdjustment? adjustment;
 
-  /// デモのデータとみなして、調整の記録を作らなかったか。
-  final bool skippedAsDemo;
+  /// 差から除いた、デモの裏付けのない距離(km)。デモの記録が無い人は 0。
+  final double demoExcludedKm;
 }
 
 /// 今日・今月の距離、連続日数、ペース、ラン履歴のカレンダーに数える記録だけを

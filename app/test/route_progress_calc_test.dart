@@ -106,13 +106,18 @@ void main() {
     });
   });
 
-  group('looksLikeDemoProgress', () {
-    test('デモのデータの国道と距離が一致したときだけ true', () {
-      expect(looksLikeDemoProgress(routeId: '1', storedKm: 42.5), isTrue);
-      expect(looksLikeDemoProgress(routeId: '174', storedKm: 0.187), isTrue);
-      expect(looksLikeDemoProgress(routeId: '130', storedKm: 0.5), isTrue);
-      expect(looksLikeDemoProgress(routeId: '1', storedKm: 42.6), isFalse);
-      expect(looksLikeDemoProgress(routeId: '2', storedKm: 42.5), isFalse);
+  group('hasDemoRunLogs', () {
+    test('デモの記録(log_001〜log_004)が1件でもあれば true', () {
+      expect(hasDemoRunLogs(['log_1733000000000000', 'log_004']), isTrue);
+      expect(hasDemoRunLogs(['log_001']), isTrue);
+      expect(hasDemoRunLogs(['log_1733000000000000', 'log_0010']), isFalse);
+      expect(hasDemoRunLogs(const []), isFalse);
+    });
+
+    test('デモの裏付けのない距離: 国道1号は 42.5 − (5.24 + 8.1 + 7.4) = 21.76km', () {
+      expect(demoUnbackedProgressKm['1'], closeTo(21.76, 1e-9));
+      expect(demoUnbackedProgressKm['134'], -6.3);
+      expect(demoUnbackedProgressKm['2'], isNull);
     });
   });
 
@@ -128,7 +133,7 @@ void main() {
         startedAt: startedAt,
       );
       expect(plan.adjustment, isNull);
-      expect(plan.skippedAsDemo, isFalse);
+      expect(plan.demoExcludedKm, 0);
     });
 
     test('差が 0.01km 未満なら、作らない', () {
@@ -192,17 +197,84 @@ void main() {
       expect(s.completedAt, completedAt);
     });
 
-    test('デモのデータの進捗(国道1号 42.5km)は、調整の記録を作らない', () {
-      // デモの記録(log_001 5.24km、log_002 8.1km)だけでは 13.34km
+    // デモのデータの国道1号: 進捗 42.5km、記録 log_001 5.24 + log_002 8.1 + log_004 7.4 = 20.74km
+    List<RunFact> demoRoute1Logs() =>
+        [_run('log_001', 5.24, _day(1)), _run('log_002', 8.1, _day(2)), _run('log_004', 7.4, _day(3))];
+
+    test('デモのデータのままの人(国道1号 42.5km)は、調整の記録を作らない', () {
       final plan = planMigrationAdjustment(
         uid: 'u1',
         routeId: '1',
         storedKm: 42.5,
-        facts: [_run('log_001', 5.24, _day(1)), _run('log_002', 8.1, _day(2))],
+        facts: demoRoute1Logs(),
         startedAt: startedAt,
+        hasDemoData: true,
       );
       expect(plan.adjustment, isNull);
-      expect(plan.skippedAsDemo, isTrue);
+      expect(plan.demoExcludedKm, closeTo(21.76, 1e-9));
+    });
+
+    test('デモが入ったあとに 3km 走った人(進捗 45.5km、記録 23.74km)は、調整の記録を作らない', () {
+      // 以前の見分け方(進捗がデモの値とちょうど同じか)では、デモとみなされず、
+      // デモの裏付けのない 21.76km が調整の記録として本物の距離になっていた。
+      final plan = planMigrationAdjustment(
+        uid: 'u1',
+        routeId: '1',
+        storedKm: 45.5,
+        facts: [...demoRoute1Logs(), _run('log_1733000000000000', 3, _day(10))],
+        startedAt: startedAt,
+        hasDemoData: true,
+      );
+      expect(plan.adjustment, isNull);
+    });
+
+    test('デモがあり、さらに同期のずれで 2km 分の進捗だけがある人は、2km の調整の記録を作る', () {
+      final plan = planMigrationAdjustment(
+        uid: 'u1',
+        routeId: '1',
+        storedKm: 44.5,
+        facts: demoRoute1Logs(),
+        startedAt: startedAt,
+        hasDemoData: true,
+      );
+      expect(plan.adjustment!.distanceKm, closeTo(2, 1e-9));
+    });
+
+    test('デモの記録を消した人も、消したときに進捗も減っているので、調整の記録を作らない', () {
+      // log_004(7.4km)を消した: 進捗 42.5 − 7.4 = 35.1km、記録 13.34km
+      final plan = planMigrationAdjustment(
+        uid: 'u1',
+        routeId: '1',
+        storedKm: 35.1,
+        facts: [_run('log_001', 5.24, _day(1)), _run('log_002', 8.1, _day(2))],
+        startedAt: startedAt,
+        hasDemoData: true,
+      );
+      expect(plan.adjustment, isNull);
+    });
+
+    test('デモの記録がある人の、デモの記録が無い国道(174号 0.187km)も、デモの分を除く', () {
+      final plan = planMigrationAdjustment(
+        uid: 'u1',
+        routeId: '174',
+        storedKm: 0.187,
+        facts: const [],
+        startedAt: startedAt,
+        hasDemoData: true,
+      );
+      expect(plan.adjustment, isNull);
+    });
+
+    test('デモの記録が無い人は、国道1号でもふつうに計算する', () {
+      final plan = planMigrationAdjustment(
+        uid: 'u1',
+        routeId: '1',
+        storedKm: 42.5,
+        facts: [_run('log_1733000000000000', 13.34, _day(1))],
+        startedAt: startedAt,
+      );
+      expect(plan.adjustment!.distanceKm, closeTo(29.16, 1e-9));
+      expect(plan.demoExcludedKm, 0);
     });
 
     test('調整の記録の ID は、ユーザーと国道ごとに決まった値(何度移行しても1件)', () {
