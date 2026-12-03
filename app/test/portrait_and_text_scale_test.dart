@@ -89,7 +89,7 @@ void main() {
 
   group('計測画面 (小さい画面 320×568)', () {
     for (final scale in [1.0, 2.0, 3.0]) {
-      testWidgets('文字サイズ ${scale}倍でも、はみ出さない', (tester) async {
+      testWidgets('文字サイズ $scale倍でも、はみ出さない', (tester) async {
         tester.view.physicalSize = const Size(320 * 3, 568 * 3);
         tester.view.devicePixelRatio = 3;
         addTearDown(tester.view.reset);

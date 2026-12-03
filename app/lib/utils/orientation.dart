@@ -1,6 +1,5 @@
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
-import 'package:meta/meta.dart';
 
 /// 縦向きに固定するのは、画面の短い辺がこれ未満(論理ピクセル)の端末だけ。
 ///
