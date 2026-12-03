@@ -247,8 +247,13 @@ class RouteRepository {
 
   Future<UserRouteProgress?> getProgress(String routeId) async {
     await ensureSeeded();
-    final db = await _db;
-    final rows = await db.query(
+    return _queryProgress(await _db, routeId);
+  }
+
+  /// [getProgress] の読み出し部分。トランザクションの中からも使えるよう
+  /// [DatabaseExecutor] を受け取る(シードの確認は呼び出し側で済ませておく)。
+  Future<UserRouteProgress?> _queryProgress(DatabaseExecutor executor, String routeId) async {
+    final rows = await executor.query(
       'user_route_progress',
       where: 'user_id = ? AND route_id = ?',
       whereArgs: [userId, routeId],
@@ -286,8 +291,11 @@ class RouteRepository {
   }
 
   Future<void> saveProgress(UserRouteProgress progress) async {
-    final db = await _db;
-    await db.insert(
+    await _saveProgressIn(await _db, progress);
+  }
+
+  Future<void> _saveProgressIn(DatabaseExecutor executor, UserRouteProgress progress) async {
+    await executor.insert(
       'user_route_progress',
       progress.toMap(),
       conflictAlgorithm: ConflictAlgorithm.replace,
@@ -482,8 +490,11 @@ class RouteRepository {
   }
 
   Future<void> _setSetting(String key, String value) async {
-    final db = await _db;
-    await db.insert(
+    await _setSettingIn(await _db, key, value);
+  }
+
+  Future<void> _setSettingIn(DatabaseExecutor executor, String key, String value) async {
+    await executor.insert(
       'app_settings',
       {'key': key, 'value': value},
       conflictAlgorithm: ConflictAlgorithm.replace,
@@ -525,9 +536,16 @@ class RouteRepository {
   ///   (既存の進捗があれば維持し、後で切り替えて戻せば続きから再開できる)。
   /// 最後に選択内容をapp_settingsに保存する。
   Future<void> setActiveRoute(String routeId) async {
-    final existing = await getProgress(routeId);
+    await ensureSeeded();
+    await _setActiveRouteIn(await _db, routeId);
+  }
+
+  /// [setActiveRoute] の本体。トランザクションの中からも使えるよう
+  /// [DatabaseExecutor] を受け取る(シードの確認は呼び出し側で済ませておく)。
+  Future<void> _setActiveRouteIn(DatabaseExecutor executor, String routeId) async {
+    final existing = await _queryProgress(executor, routeId);
     if (existing == null) {
-      await saveProgress(UserRouteProgress(
+      await _saveProgressIn(executor, UserRouteProgress(
         userId: userId,
         routeId: routeId,
         currentDistanceKm: 0,
@@ -536,7 +554,7 @@ class RouteRepository {
         updatedAt: DateTime.now(),
       ));
     } else if (existing.currentDistanceKm <= 0 && !existing.isCompleted) {
-      await saveProgress(UserRouteProgress(
+      await _saveProgressIn(executor, UserRouteProgress(
         userId: existing.userId,
         routeId: existing.routeId,
         currentDistanceKm: 0,
@@ -549,7 +567,7 @@ class RouteRepository {
         updatedAt: DateTime.now(),
       ));
     }
-    await _setSetting(_activeRouteIdSettingKey, routeId);
+    await _setSettingIn(executor, _activeRouteIdSettingKey, routeId);
   }
 
   Future<int> completedRouteCount() async {
@@ -606,20 +624,48 @@ class RouteRepository {
     required int durationSeconds,
     required int caloriesBurned,
   }) async {
+    // getRoute は内部でシード(DBへの書き込み)を行いうるので、
+    // トランザクションに入る前に読んでおく。
+    final route = await getRoute(routeId);
+    final db = await _db;
+    return db.transaction((txn) => _recordRunIn(
+          txn,
+          route: route,
+          routeId: routeId,
+          distanceKm: distanceKm,
+          durationSeconds: durationSeconds,
+          caloriesBurned: caloriesBurned,
+        ));
+  }
+
+  /// [recordRun] の本体。走行記録の追加と進捗の更新を、渡された
+  /// [executor](トランザクション)の中で行う。[carryOverRemainingDistance] から
+  /// 元の記録の分割と同じトランザクションで呼ぶために切り出している。
+  /// [route] は呼び出し側でトランザクションの外で読んでおく。
+  Future<RunRecordResult> _recordRunIn(
+    DatabaseExecutor executor, {
+    required NationalRoute? route,
+    required String routeId,
+    required double distanceKm,
+    required int durationSeconds,
+    required int caloriesBurned,
+  }) async {
     final now = DateTime.now();
     final logId = 'log_${now.microsecondsSinceEpoch}';
-    await addRunLog(RunLog(
-      logId: logId,
-      userId: userId,
-      routeId: routeId,
-      distanceKm: distanceKm,
-      durationSeconds: durationSeconds,
-      caloriesBurned: caloriesBurned.toDouble(),
-      recordedAt: now,
-    ));
+    await executor.insert(
+      'run_logs',
+      RunLog(
+        logId: logId,
+        userId: userId,
+        routeId: routeId,
+        distanceKm: distanceKm,
+        durationSeconds: durationSeconds,
+        caloriesBurned: caloriesBurned.toDouble(),
+        recordedAt: now,
+      ).toMap(),
+    );
 
-    final route = await getRoute(routeId);
-    final existing = await getProgress(routeId);
+    final existing = await _queryProgress(executor, routeId);
     final wasCompleted = existing?.isCompleted ?? false;
     final newDistance = (existing?.currentDistanceKm ?? 0) + distanceKm;
     final isCompleted = route != null && newDistance >= route.totalDistanceKm;
@@ -628,7 +674,7 @@ class RouteRepository {
         ? newDistance - route.totalDistanceKm
         : 0.0;
 
-    await saveProgress(UserRouteProgress(
+    await _saveProgressIn(executor, UserRouteProgress(
       userId: userId,
       routeId: routeId,
       currentDistanceKm: isCompleted ? route.totalDistanceKm : newDistance,
@@ -653,18 +699,30 @@ class RouteRepository {
   /// 元の走行記録([sourceLogId])から[remainingKm]分を差し引いて按分し、
   /// 引き継ぎ先の国道に新しい[RunLog]を作成して進捗に加算したうえで、
   /// [targetRouteId]を次の挑戦路線としてアクティブにする。
+  ///
+  /// 元の記録の分割・挑戦路線の切り替え・引き継ぎ先の記録と進捗の書き込みは、
+  /// 1つのトランザクションで行う。途中で失敗したときに「元の記録だけ短く
+  /// なって、余った距離が消える」状態を残さないため。
+  ///
+  /// 元の記録が見つからない場合は [StateError] を投げ、何も書き込まない。
+  /// 元の記録を減らさずに引き継ぎ先へ足すと、同じ距離を二重に数えてしまうため。
   Future<RunRecordResult> carryOverRemainingDistance({
     required String sourceLogId,
     required String targetRouteId,
     required double remainingKm,
   }) async {
+    // getRoute / ensureSeeded は DB へ書き込みうるので、トランザクションの外で済ませる
+    // (トランザクションの中から外側の DB を使うと、sqflite では待ち合わせで止まる)。
+    await ensureSeeded();
+    final targetRoute = await getRoute(targetRouteId);
     final db = await _db;
-    final rows = await db.query('run_logs', where: 'log_id = ?', whereArgs: [sourceLogId], limit: 1);
 
-    var carryDuration = 0;
-    var carryCalories = (remainingKm * 62).round();
+    return db.transaction((txn) async {
+      final rows = await txn.query('run_logs', where: 'log_id = ?', whereArgs: [sourceLogId], limit: 1);
+      if (rows.isEmpty) {
+        throw StateError('引き継ぎ元の走行記録が見つかりません: $sourceLogId');
+      }
 
-    if (rows.isNotEmpty) {
       final sourceLog = RunLog.fromMap(rows.first);
       final originalKm = sourceLog.distanceKm;
       final usedKm = (originalKm - remainingKm) > 0 ? (originalKm - remainingKm) : 0.0;
@@ -673,10 +731,10 @@ class RouteRepository {
       final originalCalories = sourceLog.caloriesBurned ?? (originalKm * 62);
       final usedCalories = originalCalories * ratio;
 
-      carryDuration = sourceLog.durationSeconds - usedDuration;
-      carryCalories = (originalCalories - usedCalories).round();
+      final carryDuration = sourceLog.durationSeconds - usedDuration;
+      final carryCalories = (originalCalories - usedCalories).round();
 
-      await db.update(
+      await txn.update(
         'run_logs',
         {
           'distance_km': usedKm,
@@ -686,15 +744,17 @@ class RouteRepository {
         where: 'log_id = ?',
         whereArgs: [sourceLogId],
       );
-    }
 
-    await setActiveRoute(targetRouteId);
-    return recordRun(
-      routeId: targetRouteId,
-      distanceKm: remainingKm,
-      durationSeconds: carryDuration,
-      caloriesBurned: carryCalories,
-    );
+      await _setActiveRouteIn(txn, targetRouteId);
+      return _recordRunIn(
+        txn,
+        route: targetRoute,
+        routeId: targetRouteId,
+        distanceKm: remainingKm,
+        durationSeconds: carryDuration,
+        caloriesBurned: carryCalories,
+      );
+    });
   }
 
   /// 完走ナビ（目標期日・週間ペース）の変更を保存する。

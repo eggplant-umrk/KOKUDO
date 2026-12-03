@@ -22,11 +22,14 @@ Future<void> handleRouteCompletion({
   var currentResult = initialResult;
   final repo = repository ?? RouteRepository.instance;
 
+  // await をまたいで context を使わないよう、最初に Navigator と
+  // ScaffoldMessenger を取っておき、以降はこれらの mounted で判定する。
   final navigator = Navigator.of(context, rootNavigator: true);
+  final messenger = ScaffoldMessenger.maybeOf(context);
 
   while (currentResult.justCompleted && navigator.mounted) {
     final wantsShare = await showCompletionCelebration(
-      navigator.context,
+      navigator,
       currentRoute,
       remainingKm: currentResult.hasCarryOver ? currentResult.overflowKm : 0,
     );
@@ -49,11 +52,26 @@ Future<void> handleRouteCompletion({
     );
     if (targetRoute == null || !navigator.mounted) break;
 
-    currentResult = await repo.carryOverRemainingDistance(
-      sourceLogId: currentResult.logId,
-      targetRouteId: targetRoute.routeId,
-      remainingKm: currentResult.overflowKm,
-    );
+    // 失敗しても呼び出し元(計測画面の終了処理など)を止めない。ここで例外が
+    // 漏れると、計測画面は onFinish を呼べずに終了処理の途中で固まる。
+    // 走行記録そのものは引き継ぎの前に保存済みで、引き継ぎはトランザクションで
+    // 行うので、失敗しても元の記録はそのまま残る。
+    try {
+      currentResult = await repo.carryOverRemainingDistance(
+        sourceLogId: currentResult.logId,
+        targetRouteId: targetRoute.routeId,
+        remainingKm: currentResult.overflowKm,
+      );
+    } catch (e) {
+      debugPrint('handleRouteCompletion: 残りの距離の引き継ぎに失敗しました: $e');
+      messenger?.showSnackBar(
+        const SnackBar(
+          content: Text('残りの距離を追加できませんでした。走った記録は保存されています。'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      break;
+    }
     currentRoute = targetRoute;
   }
 }
@@ -63,13 +81,17 @@ Future<void> handleRouteCompletion({
 /// CustomPainterで紙吹雪を自前描画している。
 ///
 /// 「SNSでシェア」が押された場合は `true`、閉じられた場合は `false`（または `null`）を返す。
+///
+/// [BuildContext] ではなく [NavigatorState] を受け取る。呼び出し元
+/// ([handleRouteCompletion])はループの中で await をはさんで何度も呼ぶので、
+/// context を渡すと await をまたいで使うことになるため。
 Future<bool?> showCompletionCelebration(
-  BuildContext context,
+  NavigatorState navigator,
   NationalRoute route, {
   double remainingKm = 0,
 }) {
   return showGeneralDialog<bool>(
-    context: context,
+    context: navigator.context,
     barrierDismissible: true,
     barrierLabel: '完走',
     barrierColor: Colors.black54,
