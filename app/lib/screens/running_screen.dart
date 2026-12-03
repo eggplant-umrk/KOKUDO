@@ -187,7 +187,10 @@ class _RunningScreenState extends State<RunningScreen>
     if (!_hasStarted || _isPaused) return;
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
-      setState(() => _gpsStale = _isGpsStale());
+      // 見えていない(別のタブを開いている)間は、描き直さない。計測画面は
+      // 退避中も生きているので、以前は画面外のまま毎秒描き直していた。
+      // 値は更新しておき、再表示されたときの描画で出す(_updateView)。
+      _updateView(() => _gpsStale = _isGpsStale());
       final lastSaved = _lastDraftSavedAt;
       if (lastSaved == null || _clock.now - lastSaved >= _draftSaveInterval) {
         unawaited(_saveDraft());
@@ -403,12 +406,24 @@ class _RunningScreenState extends State<RunningScreen>
       ),
       sinceSegmentStart: _clock.sinceSegmentStart,
     );
-    setState(() {
+    _updateView(() {
       // 位置情報が届いた = 受信できているので、前に出ていたエラーは消す。
       // 以前は一度エラーが出ると、正常に測れていても最後まで残っていた。
       _locationError = null;
       _gpsStale = false;
     });
+  }
+
+  /// 表示に使う値を [update] で変え、見えているときだけ描き直す。
+  ///
+  /// 見えていない間は描き直さない(値は変えておく)。再表示されるときは、
+  /// 親が isActive を変えて作り直すので、そのときの描画で最新の値が出る。
+  void _updateView(VoidCallback update) {
+    if (widget.isActive) {
+      setState(update);
+    } else {
+      update();
+    }
   }
 
   Future<void> _handleStart() async {

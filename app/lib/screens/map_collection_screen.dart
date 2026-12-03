@@ -14,7 +14,14 @@ import 'map_fullscreen_screen.dart';
 import 'share_completion_screen.dart';
 
 class MapCollectionScreen extends StatefulWidget {
-  const MapCollectionScreen({super.key});
+  const MapCollectionScreen({super.key, this.isActive = true});
+
+  /// この画面がいま表示されているか。
+  ///
+  /// 地図タブは、別のタブに移っても画面外に退避させたまま残している
+  /// (LazyOffstageTab)。退避中に走った・記録を直した分を出すため、
+  /// 再表示されたときに進捗を読み直す(地図そのものは作り直さない)。
+  final bool isActive;
 
   @override
   State<MapCollectionScreen> createState() => _MapCollectionScreenState();
@@ -60,6 +67,16 @@ class _MapCollectionScreenState extends State<MapCollectionScreen> {
   }
 
   @override
+  void didUpdateWidget(covariant MapCollectionScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 非表示から再表示に変わったら、表示中の内容はそのままで読み直す
+    // (読み込み中の表示には切り替えない)。
+    if (!oldWidget.isActive && widget.isActive && !_loading) {
+      _load(refresh: true);
+    }
+  }
+
+  @override
   void dispose() {
     _queryController.dispose();
     super.dispose();
@@ -79,7 +96,10 @@ class _MapCollectionScreenState extends State<MapCollectionScreen> {
 
   /// 地図と一覧の内容を読み込む。失敗しても例外は外に出さず、
   /// [_loadFailed] を立てて「もう一度読み込む」を出す。
-  Future<void> _load() async {
+  ///
+  /// [refresh] は、すでに表示している内容を読み直すとき(再表示のとき)。
+  /// その場合は、失敗しても今の表示を残し、「もう一度読み込む」には切り替えない。
+  Future<void> _load({bool refresh = false}) async {
     try {
       final routes = await _repo.getRoutes();
       // 459路線ぶんを1路線ずつ問い合わせると起動が遅くなるため、進捗はまとめて取る。
@@ -105,7 +125,7 @@ class _MapCollectionScreenState extends State<MapCollectionScreen> {
       });
     } catch (e) {
       debugPrint('MapCollectionScreen: 読み込めませんでした: $e');
-      if (!mounted) return;
+      if (!mounted || refresh) return;
       setState(() {
         _loading = false;
         _loadFailed = true;
