@@ -223,7 +223,9 @@ void main() {
         await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
         await tester.pump();
       }
-      await tester.pump();
+      // 国道の選択画面が閉じるアニメーションの途中では、閉じかけの画面と元の画面の
+      // 両方に同じ SnackBar が描かれる。切り替えが終わるまで待ってから数える。
+      await tester.pumpAndSettle();
 
       expect(finished, isTrue);
       expect(find.text('残りの距離を追加できませんでした。走った記録は保存されています。'), findsOneWidget);
