@@ -13,6 +13,7 @@ import '../utils/pace_utils.dart';
 import '../utils/run_log_edit.dart';
 import '../widgets/gradient_button.dart';
 import '../widgets/load_error_view.dart';
+import '../widgets/save_failed_snack_bar.dart';
 import '../widgets/route_sign_badge.dart';
 import '../widgets/stat_tile.dart';
 
@@ -124,6 +125,9 @@ class _RunHistoryScreenState extends State<RunHistoryScreen> {
 
   /// 記録カードをタップしたときに編集/削除シートを開く。
   Future<void> _openEditSheet(RunLog log) async {
+    // 保存(更新・削除)している間は開かない。開けると、保存前の古い内容の
+    // まま、同じ記録をもう一度保存できてしまう。
+    if (_savingLog) return;
     final result = await showModalBottomSheet<({bool delete, double distanceKm, int durationSeconds})>(
       context: context,
       isScrollControlled: true,
@@ -136,15 +140,7 @@ class _RunHistoryScreenState extends State<RunHistoryScreen> {
     if (result == null) return;
 
     if (result.delete) {
-      await _repo.deleteRunLog(log);
-      // 削除をクラウドにも伝える。待たないのは追加のときと同じ理由。
-      unawaited(FirestoreSyncRepository.instance.syncNow());
-      if (!mounted) return;
-      await _load();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('記録を削除しました')),
-      );
+      await _deleteLog(log);
       return;
     }
 
@@ -157,17 +153,54 @@ class _RunHistoryScreenState extends State<RunHistoryScreen> {
       );
       return;
     }
-    await _repo.updateRunLog(
-      oldLog: log,
-      distanceKm: result.distanceKm,
-      durationSeconds: result.durationSeconds,
-      // 距離を変えたらカロリーも計算し直す(変えていなければ元の値を残す)。
-      caloriesBurned: RunLogEdit.resolveCalories(
-        originalKm: log.distanceKm,
-        originalCalories: log.caloriesBurned,
-        newKm: result.distanceKm,
-      ),
-    );
+    await _updateLog(log, distanceKm: result.distanceKm, durationSeconds: result.durationSeconds);
+  }
+
+  /// 保存(更新・削除)している間は true。編集シートを開かないため、
+  /// 「もう一度」が連打されても保存を二重に走らせないために使う。
+  bool _savingLog = false;
+
+  /// 保存の失敗の知らせ。画面を閉じるときに一緒に閉じる。
+  final SaveFailedSnackBar _saveFailedSnackBar = SaveFailedSnackBar();
+
+  @override
+  void dispose() {
+    // 画面を閉じたあとに「もう一度」を押せないよう、知らせも閉じる。
+    _saveFailedSnackBar.dismiss();
+    super.dispose();
+  }
+
+  /// 記録を更新する。
+  ///
+  /// 失敗したら SnackBar で知らせ、「もう一度」で同じ内容を保存し直せるように
+  /// する。更新(updateRunLog)は1つのトランザクションなので、失敗したときは
+  /// 何も変わっていない。そのため同期は呼ばず、表示も読み直さない。
+  Future<void> _updateLog(RunLog log, {required double distanceKm, required int durationSeconds}) async {
+    if (_savingLog || !mounted) return;
+    setState(() => _savingLog = true);
+    try {
+      await _repo.updateRunLog(
+        oldLog: log,
+        distanceKm: distanceKm,
+        durationSeconds: durationSeconds,
+        // 距離を変えたらカロリーも計算し直す(変えていなければ元の値を残す)。
+        caloriesBurned: RunLogEdit.resolveCalories(
+          originalKm: log.distanceKm,
+          originalCalories: log.caloriesBurned,
+          newKm: distanceKm,
+        ),
+      );
+    } catch (e) {
+      debugPrint('RunHistoryScreen: 記録を更新できませんでした: $e');
+      _showSaveFailed(
+        '記録を更新できませんでした。もう一度お試しください。',
+        retry: () => _updateLog(log, distanceKm: distanceKm, durationSeconds: durationSeconds),
+      );
+      return;
+    } finally {
+      // 失敗しても必ず戻す(戻さないと、記録をタップしても何も開かなくなる)。
+      if (mounted) setState(() => _savingLog = false);
+    }
     unawaited(FirestoreSyncRepository.instance.syncNow());
     if (!mounted) return;
     await _load();
@@ -175,6 +208,39 @@ class _RunHistoryScreenState extends State<RunHistoryScreen> {
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('記録を更新しました')),
     );
+  }
+
+  /// 記録を削除する。失敗したときの扱いは [_updateLog] と同じ。
+  Future<void> _deleteLog(RunLog log) async {
+    if (_savingLog || !mounted) return;
+    setState(() => _savingLog = true);
+    try {
+      await _repo.deleteRunLog(log);
+    } catch (e) {
+      debugPrint('RunHistoryScreen: 記録を削除できませんでした: $e');
+      _showSaveFailed(
+        '記録を削除できませんでした。もう一度お試しください。',
+        retry: () => _deleteLog(log),
+      );
+      return;
+    } finally {
+      if (mounted) setState(() => _savingLog = false);
+    }
+    // 削除をクラウドにも伝える。待たないのは追加のときと同じ理由。
+    unawaited(FirestoreSyncRepository.instance.syncNow());
+    if (!mounted) return;
+    await _load();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('記録を削除しました')),
+    );
+  }
+
+  /// 保存に失敗したことを知らせ、「もう一度」で [retry] を呼べるようにする。
+  /// 例外の中身は出さない(ログにだけ残す)。
+  void _showSaveFailed(String message, {required VoidCallback retry}) {
+    if (!mounted) return;
+    _saveFailedSnackBar.show(ScaffoldMessenger.of(context), message, onRetry: retry);
   }
 
   @override

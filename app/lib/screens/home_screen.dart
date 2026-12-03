@@ -16,6 +16,7 @@ import '../widgets/completion_celebration.dart';
 import '../widgets/gradient_button.dart';
 import '../widgets/hero_stage.dart';
 import '../widgets/load_error_view.dart';
+import '../widgets/save_failed_snack_bar.dart';
 import '../widgets/route_sign_badge.dart';
 import '../widgets/stat_tile.dart';
 import 'change_route_screen.dart';
@@ -36,6 +37,19 @@ class _HomeScreenState extends State<HomeScreen> {
 
   /// 読み込みに失敗した。読み込み中の表示の代わりに「もう一度読み込む」を出す。
   bool _loadFailed = false;
+
+  /// 手入力の距離を保存している間は true。
+  bool _savingManualDistance = false;
+
+  /// 保存の失敗の知らせ。画面を閉じるときに一緒に閉じる。
+  final SaveFailedSnackBar _saveFailedSnackBar = SaveFailedSnackBar();
+
+  @override
+  void dispose() {
+    // 画面を閉じたあとに「もう一度」を押せないよう、知らせも閉じる。
+    _saveFailedSnackBar.dismiss();
+    super.dispose();
+  }
   String? _routeId;
   NationalRoute? _route;
   UserRouteProgress? _progress;
@@ -174,14 +188,57 @@ class _HomeScreenState extends State<HomeScreen> {
       builder: (sheetContext) => const _AddDistanceSheet(),
     );
     if (result == null || result.distanceKm <= 0 || !mounted) return;
-
-    final caloriesBurned = estimateCaloriesKcal(result.distanceKm);
-    final recordResult = await _repo.recordRun(
+    await _saveManualDistance(
       routeId: routeId,
+      route: route,
       distanceKm: result.distanceKm,
       durationSeconds: result.durationSeconds,
-      caloriesBurned: caloriesBurned,
     );
+  }
+
+  /// 手入力の距離を保存する。
+  ///
+  /// 失敗したら、黙って終わらせずに SnackBar で知らせ、「もう一度」で
+  /// 同じ内容を保存し直せるようにする。保存(recordRun)は1つの
+  /// トランザクションなので、失敗したときは何も変わっていない。そのため
+  /// 同期は呼ばず、表示も読み直さない(今の表示が保存されている内容のまま)。
+  Future<void> _saveManualDistance({
+    required String routeId,
+    required NationalRoute route,
+    required double distanceKm,
+    required int durationSeconds,
+  }) async {
+    // 保存中にもう一度呼ばれても(「もう一度」の連打など)、二重に保存しない。
+    if (_savingManualDistance || !mounted) return;
+    _savingManualDistance = true;
+    final RunRecordResult recordResult;
+    // try で囲むのは保存だけ。保存に成功したあとの処理(お祝い・同期・
+    // 読み直し)で起きた例外を「保存の失敗」と扱い、「もう一度」で同じ
+    // 記録を二重に追加しないようにするため。
+    try {
+      recordResult = await _repo.recordRun(
+        routeId: routeId,
+        distanceKm: distanceKm,
+        durationSeconds: durationSeconds,
+        caloriesBurned: estimateCaloriesKcal(distanceKm),
+      );
+    } catch (e) {
+      debugPrint('HomeScreen: 手入力の距離を保存できませんでした: $e');
+      if (!mounted) return;
+      _saveFailedSnackBar.show(
+        ScaffoldMessenger.of(context),
+        '${distanceKm.toStringAsFixed(2)}km を追加できませんでした。もう一度お試しください。',
+        onRetry: () => _saveManualDistance(
+          routeId: routeId,
+          route: route,
+          distanceKm: distanceKm,
+          durationSeconds: durationSeconds,
+        ),
+      );
+      return;
+    } finally {
+      _savingManualDistance = false;
+    }
 
     if (!mounted) return;
     // 手動の追加でも完走しうるので、計測で完走したときと同じ演出・残距離引き継ぎを出す。
@@ -202,7 +259,7 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('${result.distanceKm.toStringAsFixed(2)}km を追加しました'),
+        content: Text('${distanceKm.toStringAsFixed(2)}km を追加しました'),
         behavior: SnackBarBehavior.floating,
       ),
     );
