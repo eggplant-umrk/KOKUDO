@@ -126,7 +126,8 @@ void main() {
   group('AuthRepository のアカウント削除(Apple ユーザー)', () {
     test('直近のログインが無く requires-recent-login になる状態でも、再認証 → トークン無効化 → 削除の順で消せる', () async {
       final calls = <String>[];
-      final auth = _RecordingAuth(_AppleUser(calls), calls);
+      final user = _AppleUser(calls);
+      final auth = _RecordingAuth(user, calls);
       var getterCalls = 0;
       final repo = AuthRepository.forTesting(
         auth: auth,
@@ -143,6 +144,11 @@ void main() {
       expect(calls, ['reauthenticate', 'revoke:auth-code-xyz', 'delete']);
       // 確認画面は1回だけ(準備で取ったものを削除で使い回す)。
       expect(getterCalls, 1);
+      // 再認証には idToken だけを使い、無効化に使う authorizationCode は入れない
+      // (authorizationCode は1回しか使えないため)。
+      final reauthCredential = user.reauthCredentials.single as OAuthCredential;
+      expect(reauthCredential.idToken, 'id-token-abc');
+      expect(reauthCredential.accessToken, isNull);
     });
 
     test('Apple の確認画面がキャンセルされたら reauthCancelled を投げ、何も消さない', () async {
@@ -242,9 +248,13 @@ class _AppleUser extends MockUser {
   final List<String> calls;
   final FirebaseAuthException? reauthError;
 
+  /// 再認証に渡された資格情報。中身(authorizationCode を含めていないか)を確かめる。
+  final List<AuthCredential?> reauthCredentials = [];
+
   @override
   Future<UserCredential> reauthenticateWithCredential(AuthCredential? credential) async {
     calls.add('reauthenticate');
+    reauthCredentials.add(credential);
     final error = reauthError;
     if (error != null) throw error;
     return super.reauthenticateWithCredential(credential);

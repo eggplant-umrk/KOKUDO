@@ -125,8 +125,13 @@ class AuthRepository {
     return userCredential;
   }
 
-  Future<({OAuthCredential oauthCredential, AuthorizationCredentialAppleID appleId})?>
-      _requestAppleCredential() async {
+  Future<
+      ({
+        OAuthCredential oauthCredential,
+        AuthorizationCredentialAppleID appleId,
+        String idToken,
+        String rawNonce,
+      })?> _requestAppleCredential() async {
     final rawNonce = _generateNonce();
     final nonce = _sha256ofString(rawNonce);
 
@@ -157,7 +162,12 @@ class AuthRepository {
       rawNonce: rawNonce,
       accessToken: appleCredential.authorizationCode,
     );
-    return (oauthCredential: oauthCredential, appleId: appleCredential);
+    return (
+      oauthCredential: oauthCredential,
+      appleId: appleCredential,
+      idToken: idToken,
+      rawNonce: rawNonce,
+    );
   }
 
   /// Appleは初回ログイン時のみ氏名を返すため、Firebase側に未設定なら補完する。
@@ -300,8 +310,16 @@ class AuthRepository {
     if (appleResult == null) {
       throw const AccountDeletionException(AccountDeletionFailure.reauthCancelled);
     }
+    // 再認証用の資格情報には authorizationCode(accessToken)を入れない。
+    // authorizationCode は1回しか使えないので、再認証の側で使われてしまうと、
+    // そのあとのトークン無効化が失敗するおそれがある。Apple の再認証は
+    // idToken と rawNonce だけで足りる。
+    final reauthCredential = OAuthProvider('apple.com').credential(
+      idToken: appleResult.idToken,
+      rawNonce: appleResult.rawNonce,
+    );
     return AppleReauthCredential._(
-      appleResult.oauthCredential,
+      reauthCredential,
       appleResult.appleId.authorizationCode,
     );
   }
