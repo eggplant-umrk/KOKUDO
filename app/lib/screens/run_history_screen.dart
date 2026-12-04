@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../data/firestore_sync_repository.dart';
 import '../data/route_repository.dart';
+import '../data/sync/route_progress_calc.dart';
 import '../models/national_route.dart';
 import '../models/run_log.dart';
 import '../theme/app_colors.dart';
@@ -18,6 +19,11 @@ import '../widgets/route_sign_badge.dart';
 import '../widgets/stat_tile.dart';
 
 const List<String> _weekdayLabels = ['日', '月', '火', '水', '木', '金', '土'];
+
+bool _isAdjustment(RunLog log) => log.isAdjustment;
+
+/// 移行時の調整の記録の表示名(docs/sync-redesign.md の 5-1)。
+const String adjustmentLogLabel = '移行時の調整';
 
 /// 過去の走行記録をカレンダー形式で振り返る画面。
 /// 日付ごとに、その日走った距離と挑戦していた国道が一覧できる。
@@ -88,9 +94,11 @@ class _RunHistoryScreenState extends State<RunHistoryScreen> {
 
   static DateTime _dateOnly(DateTime d) => DateTime(d.year, d.month, d.day);
 
+  /// カレンダーの「走った日」の印。移行時の調整の記録は走った日ではないので
+  /// 数えない(一覧には「移行時の調整」として出す)。
   Map<DateTime, List<RunLog>> get _logsByDay {
     final map = <DateTime, List<RunLog>>{};
-    for (final log in _logs) {
+    for (final log in realRunsOnly(_logs, _isAdjustment)) {
       final day = _dateOnly(log.recordedAt);
       map.putIfAbsent(day, () => []).add(log);
     }
@@ -433,7 +441,8 @@ class _RunHistoryScreenState extends State<RunHistoryScreen> {
   static const double _dayMarkSize = 30;
 
   Widget _buildSummaryRow() {
-    final logs = _visibleLogs;
+    // 回数と合計距離は、走った記録だけで数える(移行時の調整の記録を除く)。
+    final logs = realRunsOnly(_visibleLogs, _isAdjustment);
     final totalKm = logs.fold<double>(0, (sum, l) => sum + l.distanceKm);
     final label = _selectedDay != null
         ? '${_selectedDay!.month}月${_selectedDay!.day}日の記録'
@@ -569,13 +578,23 @@ class _RunLogCard extends StatelessWidget {
                         _field(Icons.straighten, '距離', formatKm(log.distanceKm, digits: digits)),
                         const SizedBox(width: 16),
                         // 所要時間(手動追加の記録は計測していないため「手動記録」と表示)。
+                        // 移行時の調整の記録は、時間 0 と出す(走った記録ではない)。
                         _field(
                           Icons.timer_outlined,
                           '所要時間',
-                          hasDuration ? formatDurationClock(log.durationSeconds) : '手動記録',
+                          log.isAdjustment
+                              ? formatDurationClock(0)
+                              : (hasDuration ? formatDurationClock(log.durationSeconds) : '手動記録'),
                         ),
                       ],
                     ),
+                    if (log.isAdjustment) ...[
+                      const SizedBox(height: 4),
+                      const Text(
+                        adjustmentLogLabel,
+                        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: AppColors.textTertiary),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -709,7 +728,9 @@ class _EditRunLogSheetState extends State<_EditRunLogSheet> {
                 ),
               ),
               Text(
-                route != null ? '${route.name}の記録を編集' : '記録を編集',
+                widget.log.isAdjustment
+                    ? '$adjustmentLogLabelの記録を編集'
+                    : (route != null ? '${route.name}の記録を編集' : '記録を編集'),
                 style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: AppColors.textPrimary),
               ),
               const SizedBox(height: 4),

@@ -7,6 +7,7 @@ import '../data/prefecture_shapes.dart';
 import '../data/route_catalog.dart';
 import '../data/route_geometry.dart';
 import '../data/route_repository.dart';
+import '../data/sync/route_progress_calc.dart';
 import '../models/national_route.dart';
 import '../models/run_log.dart';
 import '../theme/app_colors.dart';
@@ -97,7 +98,8 @@ class _ShareCompletionScreenState extends State<ShareCompletionScreen> {
     await PrefectureShapes.load();
     final lines = await RouteGeometry.load(route.geojsonPath);
     final progress = await RouteRepository.instance.getProgress(route.routeId);
-    final logs = await RouteRepository.instance.getRunLogs();
+    // 「かかった日数」は走った記録だけで数える(移行時の調整の記録を除く)。
+    final logs = realRunsOnly(await RouteRepository.instance.getRunLogs(), (l) => l.isAdjustment);
 
     // 完走日が入っていない古いデータもあるので、その場合は今日にする。
     final completedAt = progress?.completedAt ?? DateTime.now();
