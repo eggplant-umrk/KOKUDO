@@ -57,13 +57,7 @@ class RunLog {
     );
   }
 
-  /// Firestore に送る形。
-  ///
-  /// 同期の作り直し(次の PR)までは、これまでと同じ7項目のままにする。
-  /// 新しい項目(updated_at など)を送るのは、セキュリティルールを本番に
-  /// 反映してから、新しい同期で行う。
-  /// フィールドを足す・消すときは app/firestore.rules の isValidRunLog も
-  /// 合わせて直すこと(理由は UserRouteProgress.toMap のコメント参照)。
+  /// 記録の中身(古いアプリ 1.0.x と同じ7項目)。
   Map<String, Object?> toMap() {
     return {
       'log_id': logId,
@@ -73,6 +67,24 @@ class RunLog {
       'duration_seconds': durationSeconds,
       'calories_burned': caloriesBurned,
       'recorded_at': recordedAt.toIso8601String(),
+    };
+  }
+
+  /// Firestore(users/{uid}/runLogs/{logId})に送る形。7項目に、updated_at・
+  /// is_adjustment(真偽値)・adjustment_completed_at を足したもの。
+  /// 時刻は UTC の ISO 8601(toSyncTimestamp)。updated_at の無い記録は送らない
+  /// 前提(同期は updated_at の新しい方を送る)だが、無ければ項目ごと省く。
+  ///
+  /// フィールドを足す・消すときは app/firestore.rules の isValidRunLog も
+  /// 合わせて直すこと(理由は UserRouteProgress.toMap のコメント参照)。
+  Map<String, Object?> toCloudMap() {
+    final updated = updatedAt;
+    final adjustmentCompleted = adjustmentCompletedAt;
+    return {
+      ...toMap(),
+      if (updated != null) 'updated_at': toSyncTimestamp(updated),
+      'is_adjustment': isAdjustment,
+      'adjustment_completed_at': adjustmentCompleted == null ? null : toSyncTimestamp(adjustmentCompleted),
     };
   }
 

@@ -1,4 +1,6 @@
-import 'package:meta/meta.dart';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart';
 
 import '../models/national_route.dart';
@@ -112,6 +114,31 @@ class RouteRepository {
       // 計測の途中経過も、このアカウントのものなので消す。
       await txn.delete('app_settings', where: 'key = ?', whereArgs: [_runDraftKey(uid)]);
       await txn.delete('app_settings', where: 'key = ?', whereArgs: [_runDraftKey(fallbackUserId)]);
+      // 同期の移行の印と、移行の前の進捗の写しの、このアカウントの分も消す。
+      await txn.delete('app_settings', where: 'key = ?', whereArgs: [_syncMigratedKey(uid)]);
+      final snapshotRows = await txn.query(
+        'app_settings',
+        where: 'key = ?',
+        whereArgs: [AppDatabase.progressBeforeV5SettingKey],
+      );
+      if (snapshotRows.isNotEmpty) {
+        List<Object?> rows;
+        try {
+          rows = jsonDecode(snapshotRows.first['value'] as String) as List<Object?>;
+        } catch (_) {
+          rows = const [];
+        }
+        final kept = rows
+            .whereType<Map<String, Object?>>()
+            .where((row) => row['user_id'] != uid && row['user_id'] != fallbackUserId)
+            .toList();
+        await txn.update(
+          'app_settings',
+          {'value': jsonEncode(kept)},
+          where: 'key = ?',
+          whereArgs: [AppDatabase.progressBeforeV5SettingKey],
+        );
+      }
     });
   }
 
@@ -322,11 +349,11 @@ class RouteRepository {
 
   /// [getProgress] の読み出し部分。トランザクションの中からも使えるよう
   /// [DatabaseExecutor] を受け取る(シードの確認は呼び出し側で済ませておく)。
-  Future<UserRouteProgress?> _queryProgress(DatabaseExecutor executor, String routeId) async {
+  Future<UserRouteProgress?> _queryProgress(DatabaseExecutor executor, String routeId, {String? uid}) async {
     final rows = await executor.query(
       'user_route_progress',
       where: 'user_id = ? AND route_id = ?',
-      whereArgs: [userId, routeId],
+      whereArgs: [uid ?? userId, routeId],
     );
     if (rows.isEmpty) return null;
     return UserRouteProgress.fromMap(rows.first);
@@ -380,46 +407,6 @@ class RouteRepository {
       'run_logs',
       (log.updatedAt == null ? log.copyWith(updatedAt: DateTime.now()) : log).toDbMap(pendingPush: true),
     );
-  }
-
-  /// Firestoreからのプル同期用: 同じlog_idが既に存在する場合は上書きする
-  /// （[addRunLog]と異なりConflictAlgorithm.replaceを使うため、再同期時に
-  /// 重複エラーにならない）。
-  /// クラウドから取り込んだ走行記録をローカルへ反映する。
-  ///
-  /// この記録がちょうど端末側で削除された(または削除の途中で)場合に
-  /// 復活してしまわないよう、delete_run_logs への挿入([deleteRunLog])と
-  /// 同じテーブルへの読み書きを1つのトランザクションにまとめている。
-  /// sqfliteは同一DBへのトランザクションを直列に実行するため、
-  /// [deleteRunLog] と本メソッドがほぼ同時に呼ばれても、どちらが先に
-  /// コミットされたかで結果が一意に決まる(削除が先ならここでスキップし、
-  /// 取り込みが先でも直後の削除がrun_logsから消して控えを残すので、
-  /// 呼び出し順に関わらず最終的に「削除済み」の状態に収束する)。
-  Future<void> upsertRunLog(RunLog log) async {
-    final db = await _db;
-    await db.transaction((txn) async {
-      final pendingDeletion = await txn.query(
-        'deleted_run_logs',
-        columns: ['log_id'],
-        where: 'log_id = ? AND user_id IN (?, ?)',
-        whereArgs: [log.logId, currentUserId, fallbackUserId],
-        limit: 1,
-      );
-      if (pendingDeletion.isNotEmpty) return;
-      // 同期の作り直し(次の PR)までは、これまでどおりクラウドの内容で
-      // 上書きする。端末にもうある記録は、記録の中身(これまでの7項目)だけを
-      // 書き換え、updated_at・送信の印・調整の印は端末の値のまま残す。
-      final updated = await txn.update(
-        'run_logs',
-        log.toMap(),
-        where: 'log_id = ?',
-        whereArgs: [log.logId],
-      );
-      if (updated > 0) return;
-      // 端末に無い記録は、クラウドの updated_at(無ければ空=最も古い)のまま
-      // 取り込む。クラウドから来たものなので、送信の印は付けない。
-      await txn.insert('run_logs', log.toDbMap(pendingPush: false));
-    });
   }
 
   Future<List<RunLog>> getRunLogs() async {
@@ -495,7 +482,7 @@ class RouteRepository {
     });
   }
 
-  /// まだクラウドへ伝えていない「削除した走行記録」のID。
+  /// まだクラウドへ伝えていない(送信の印が付いた)「削除した走行記録」のID。
   ///
   /// ログイン前に消した記録は [fallbackUserId] のまま残っていることが
   /// あるので、そちらも拾う(ログイン時の移行が失敗していても取りこぼさない)。
@@ -504,20 +491,376 @@ class RouteRepository {
     final rows = await db.query(
       'deleted_run_logs',
       columns: ['log_id'],
-      where: 'user_id IN (?, ?)',
+      where: 'user_id IN (?, ?) AND pending_push = 1',
       whereArgs: [currentUserId, fallbackUserId],
     );
     return rows.map((row) => row['log_id'] as String).toList();
   }
 
-  /// クラウドから消し終えた控えを片付ける。
-  /// 消せなかった分は残しておき、次の同期でもう一度試す。
-  Future<void> clearRunLogDeletions(Iterable<String> logIds) async {
+  // ---------------------------------------------------------------------------
+  // 同期(FirestoreSyncRepository)から使う読み書き。docs/sync-redesign.md の
+  // 2-2〜2-5・5章。取り込みは、行ごとに、書き込む時点の端末の値と比べて、
+  // トランザクションの中で行う(読んでから書くまでの間に記録が変わっても、
+  // 新しい方を古い方で上書きしない)。
+  // ---------------------------------------------------------------------------
+
+  /// [uid] の、端末にある記録(同期で比べるため、updated_at は書いてある
+  /// とおりの文字列で返す)。
+  Future<List<LocalSyncLog>> syncLogsOf(String uid) async {
+    await ensureSeeded();
+    final db = await _db;
+    final rows = await db.query('run_logs', where: 'user_id = ?', whereArgs: [uid]);
+    return [
+      for (final row in rows)
+        LocalSyncLog(
+          log: RunLog.fromMap(row),
+          updatedAtRaw: row['updated_at'] as String? ?? '',
+          pendingPush: row['pending_push'] == 1,
+        ),
+    ];
+  }
+
+  /// [uid](と、ログイン前の [fallbackUserId])の、端末にある削除の控え。
+  Future<List<LocalTombstone>> syncTombstonesOf(String uid) async {
+    final db = await _db;
+    final rows = await db.query(
+      'deleted_run_logs',
+      where: 'user_id IN (?, ?)',
+      whereArgs: [uid, fallbackUserId],
+    );
+    return [
+      for (final row in rows)
+        LocalTombstone(
+          logId: row['log_id'] as String,
+          deletedAtRaw: row['deleted_at'] as String? ?? '',
+          pendingPush: row['pending_push'] == 1,
+        ),
+    ];
+  }
+
+  /// クラウドの記録([cloudData]。runLogs の文書)を、端末に取り込む。
+  ///
+  /// トランザクションの中で、端末の削除の控えと記録を読み直し、
+  /// [decideLogSync] で「クラウドの方が新しい」ときだけ書き込む。取り込んだら、
+  /// その国道の進捗を計算し直す。取り込んだら true。
+  Future<bool> applyCloudRunLog(String uid, Map<String, Object?> cloudData) async {
+    await ensureSeeded();
+    final cloudLog = RunLog.fromMap(cloudData);
+    final cloudUpdatedAtRaw = cloudData['updated_at'] as String? ?? '';
+    final db = await _db;
+    final now = DateTime.now();
+    return db.transaction((txn) async {
+      final tombstone = await txn.query(
+        'deleted_run_logs',
+        columns: ['log_id'],
+        where: 'log_id = ? AND user_id IN (?, ?)',
+        whereArgs: [cloudLog.logId, uid, fallbackUserId],
+        limit: 1,
+      );
+      final localRows = await txn.query('run_logs', where: 'log_id = ?', whereArgs: [cloudLog.logId], limit: 1);
+      final local = localRows.isEmpty ? null : localRows.first;
+      final action = decideLogSync(LogSyncState(
+        localUpdatedAt: local == null ? null : (local['updated_at'] as String? ?? ''),
+        cloudUpdatedAt: cloudUpdatedAtRaw,
+        localTombstone: tombstone.isNotEmpty,
+      ));
+      if (action != LogSyncAction.takeCloud) return false;
+
+      final taken = RunLog(
+        logId: cloudLog.logId,
+        userId: uid,
+        routeId: cloudLog.routeId,
+        distanceKm: cloudLog.distanceKm,
+        durationSeconds: cloudLog.durationSeconds,
+        caloriesBurned: cloudLog.caloriesBurned,
+        recordedAt: cloudLog.recordedAt,
+        updatedAt: cloudLog.updatedAt,
+        isAdjustment: cloudLog.isAdjustment,
+        adjustmentCompletedAt: cloudLog.adjustmentCompletedAt,
+      );
+      await txn.insert(
+        'run_logs',
+        taken.toDbMap(pendingPush: false),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      final oldRouteId = local?['route_id'] as String?;
+      // 進捗の行がまだ無い国道は、ここでは作らない。同期の最後に、クラウドの
+      // 設定を取り込んでから作る(ここで今の時刻の行を作ると、クラウドの設定より
+      // 新しいことになって、設定が取り込まれなくなる)。
+      await _recomputeProgressIn(txn, routeId: taken.routeId, now: now, uid: uid);
+      if (oldRouteId != null && oldRouteId != taken.routeId) {
+        await _recomputeProgressIn(txn, routeId: oldRouteId, now: now, uid: uid);
+      }
+      return true;
+    });
+  }
+
+  /// 記録 [logId] を、消えたものとして端末に反映する(削除の控えは常に勝つ)。
+  ///
+  /// 端末の記録を消し、控えが無ければ [deletedAtRaw] で作る(クラウドから来た
+  /// 控えなので、送信の印は付けない)。記録を消したら、その国道の進捗を
+  /// 計算し直す。
+  Future<void> applyTombstone(String uid, String logId, {required String deletedAtRaw}) async {
+    await ensureSeeded();
+    final db = await _db;
+    final now = DateTime.now();
+    await db.transaction((txn) async {
+      final localRows = await txn.query('run_logs', columns: ['route_id'], where: 'log_id = ?', whereArgs: [logId]);
+      await txn.delete('run_logs', where: 'log_id = ?', whereArgs: [logId]);
+      await txn.insert(
+        'deleted_run_logs',
+        {'log_id': logId, 'user_id': uid, 'deleted_at': deletedAtRaw, 'pending_push': 0},
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+      for (final row in localRows) {
+        await _recomputeProgressIn(txn, routeId: row['route_id'] as String, now: now, uid: uid);
+      }
+    });
+  }
+
+  /// 記録をクラウドへ送り終えた。送った時点から変わっていなければ(updated_at が
+  /// [updatedAtRaw] のまま)、送信の印を外す。同期の途中で編集されていたら、
+  /// 印を残して次の同期で送る。
+  Future<void> markRunLogPushed(String logId, String updatedAtRaw) async {
+    final db = await _db;
+    await db.update(
+      'run_logs',
+      {'pending_push': 0},
+      where: 'log_id = ? AND updated_at = ?',
+      whereArgs: [logId, updatedAtRaw],
+    );
+  }
+
+  /// 削除の控えをクラウドへ送り終えた。控えは消さずに残し、送信の印だけ外す。
+  Future<void> markRunLogDeletionsPushed(Iterable<String> logIds) async {
     final ids = logIds.toList();
     if (ids.isEmpty) return;
     final db = await _db;
     final placeholders = List.filled(ids.length, '?').join(', ');
-    await db.delete('deleted_run_logs', where: 'log_id IN ($placeholders)', whereArgs: ids);
+    await db.update(
+      'deleted_run_logs',
+      {'pending_push': 0},
+      where: 'log_id IN ($placeholders)',
+      whereArgs: ids,
+    );
+  }
+
+  /// [uid] の進捗の行(同期で比べるため、updated_at は書いてあるとおりの文字列も返す)。
+  Future<List<({UserRouteProgress progress, String updatedAtRaw})>> syncProgressOf(String uid) async {
+    await ensureSeeded();
+    final db = await _db;
+    final rows = await db.query('user_route_progress', where: 'user_id = ?', whereArgs: [uid]);
+    return [
+      for (final row in rows)
+        (progress: UserRouteProgress.fromMap(row), updatedAtRaw: row['updated_at'] as String? ?? ''),
+    ];
+  }
+
+  /// クラウドの進捗の文書([cloudData])から、設定(目標の期日・週の回数・
+  /// 始めた日・通過した地点)を取り込む。距離・完走は取り込まない(記録から
+  /// 計算する)。
+  ///
+  /// 端末に行が無ければ作る。あれば、トランザクションの中で読み直し、
+  /// クラウドの updated_at の方が新しいときだけ書き換える。取り込んだら true。
+  Future<bool> applyCloudProgressSettings(String uid, Map<String, Object?> cloudData) async {
+    await ensureSeeded();
+    final UserRouteProgress cloud;
+    try {
+      cloud = UserRouteProgress.fromMap({...cloudData, 'user_id': uid});
+    } catch (e) {
+      debugPrint('RouteRepository: クラウドの進捗を読めませんでした(${cloudData['route_id']}): $e');
+      return false;
+    }
+    final cloudUpdatedAtRaw = cloudData['updated_at'] as String? ?? '';
+    final db = await _db;
+    final now = DateTime.now();
+    return db.transaction((txn) async {
+      final rows = await txn.query(
+        'user_route_progress',
+        columns: ['updated_at'],
+        where: 'user_id = ? AND route_id = ?',
+        whereArgs: [uid, cloud.routeId],
+        limit: 1,
+      );
+      if (rows.isNotEmpty &&
+          !isCloudSettingsNewer(localUpdatedAt: rows.first['updated_at'] as String?, cloudUpdatedAt: cloudUpdatedAtRaw)) {
+        return false;
+      }
+      final settings = <String, Object?>{
+        'target_end_date': cloud.targetEndDate.toIso8601String(),
+        'runs_per_week_goal': cloud.runsPerWeekGoal,
+        'started_at': cloud.startedAt.toIso8601String(),
+        'cleared_checkpoints': jsonEncode(cloud.clearedCheckpoints),
+        'updated_at': cloudUpdatedAtRaw.isEmpty ? cloud.updatedAt.toIso8601String() : cloudUpdatedAtRaw,
+      };
+      if (rows.isEmpty) {
+        await txn.insert('user_route_progress', {
+          ...settings,
+          'user_id': uid,
+          'route_id': cloud.routeId,
+          'current_distance_km': 0,
+          'is_completed': 0,
+          'completed_at': null,
+        });
+      } else {
+        await txn.update(
+          'user_route_progress',
+          settings,
+          where: 'user_id = ? AND route_id = ?',
+          whereArgs: [uid, cloud.routeId],
+        );
+      }
+      // 距離・完走は記録から決める。
+      await _recomputeProgressIn(txn, routeId: cloud.routeId, now: now, uid: uid);
+      return true;
+    });
+  }
+
+  /// [uid] のすべての国道の進捗を、記録から計算し直す。記録があるのに進捗の
+  /// 行が無い国道(クラウドから記録だけ届いた、など)は、行を作る。
+  Future<void> recomputeAllProgressOf(String uid) async {
+    await ensureSeeded();
+    final db = await _db;
+    final now = DateTime.now();
+    await db.transaction((txn) async {
+      final progressRoutes = await txn.query(
+        'user_route_progress',
+        columns: ['route_id'],
+        where: 'user_id = ?',
+        whereArgs: [uid],
+      );
+      final logRoutes = await txn.query(
+        'run_logs',
+        columns: ['route_id'],
+        distinct: true,
+        where: 'user_id = ?',
+        whereArgs: [uid],
+      );
+      final routeIds = {
+        for (final row in [...progressRoutes, ...logRoutes]) row['route_id'] as String,
+      };
+      for (final routeId in routeIds) {
+        await _recomputeProgressIn(txn, routeId: routeId, now: now, createIfMissing: true, uid: uid);
+      }
+    });
+  }
+
+  /// 移行(docs/sync-redesign.md の5章)が済んだことを残す app_settings のキー。
+  static String _syncMigratedKey(String uid) => 'sync_migrated_v5:$uid';
+
+  /// [uid] の移行が済んでいるか。
+  Future<bool> isSyncMigrated(String uid) async {
+    return await _getSetting(_syncMigratedKey(uid)) != null;
+  }
+
+  /// [uid] の移行(5章)をする。まだ済んでいなければ、国道ごとに「これまでの
+  /// 進捗」と記録の合計を比べ、差の分の調整の記録を作り、済んだ印を付ける
+  /// (1つのトランザクション。途中で失敗したら何も変わらず、次の同期で
+  /// やり直す)。作った調整の記録を返す(送信の印付き。同期がクラウドへ送る)。
+  ///
+  /// - これまでの進捗 = 版5へ移した時点の端末の進捗の写し
+  ///   ([AppDatabase.progressBeforeV5SettingKey])と、クラウドの進捗の文書
+  ///   ([cloudProgress]。この同期で、まだ何も書き込む前に読んだもの)の大きい方
+  /// - 記録の合計は、クラウドと取り込み合った後の、端末の記録(調整の記録を除く)
+  /// - 調整の記録の ID は決まった値なので、もうある(別の端末が作った・
+  ///   取り込み済み)か、消した控えがあれば作らない
+  /// - デモのデータの見分けは [planMigrationAdjustment]([hasDemoRunLogs])
+  Future<List<RunLog>> applySyncMigrationIfNeeded(
+    String uid, {
+    required Map<String, Map<String, Object?>> cloudProgress,
+  }) async {
+    await ensureSeeded();
+    final db = await _db;
+    final now = DateTime.now();
+    return db.transaction((txn) async {
+      final migratedRows = await txn.query(
+        'app_settings',
+        where: 'key = ?',
+        whereArgs: [_syncMigratedKey(uid)],
+      );
+      if (migratedRows.isNotEmpty) return const <RunLog>[];
+
+      final stored = <String, _StoredProgress>{};
+      void addStored(String routeId, Object? km, bool completed, Object? completedAt, Object? startedAt) {
+        final distance = km is num ? km.toDouble() : 0.0;
+        final completedTime = completed && completedAt is String ? DateTime.tryParse(completedAt) : null;
+        final startedTime = startedAt is String ? DateTime.tryParse(startedAt) : null;
+        stored[routeId] = (stored[routeId] ?? const _StoredProgress()).merge(
+          _StoredProgress(km: distance, completedAt: completedTime, startedAt: startedTime),
+        );
+      }
+
+      final snapshotRows = await txn.query(
+        'app_settings',
+        where: 'key = ?',
+        whereArgs: [AppDatabase.progressBeforeV5SettingKey],
+      );
+      if (snapshotRows.isNotEmpty) {
+        try {
+          final snapshot = (jsonDecode(snapshotRows.first['value'] as String) as List).cast<Map<String, Object?>>();
+          for (final row in snapshot) {
+            final owner = row['user_id'];
+            if (owner != uid && owner != fallbackUserId) continue;
+            addStored(row['route_id'] as String, row['current_distance_km'], row['is_completed'] == 1,
+                row['completed_at'], null);
+          }
+        } catch (e) {
+          debugPrint('RouteRepository: 移行の前の進捗の写しを読めませんでした: $e');
+        }
+      }
+      for (final entry in cloudProgress.entries) {
+        final data = entry.value;
+        final completed = data['is_completed'] == 1 || data['is_completed'] == true;
+        addStored(entry.key, data['current_distance_km'], completed, data['completed_at'], data['started_at']);
+      }
+
+      final logRows = await txn.query('run_logs', where: 'user_id = ?', whereArgs: [uid]);
+      final logs = logRows.map(RunLog.fromMap).toList();
+      final existingIds = logs.map((l) => l.logId).toSet();
+      final tombstoneRows = await txn.query('deleted_run_logs', columns: ['log_id']);
+      final tombstoneIds = tombstoneRows.map((r) => r['log_id'] as String).toSet();
+      final hasDemoData = hasDemoRunLogs(existingIds);
+
+      final created = <RunLog>[];
+      for (final MapEntry(key: routeId, value: before) in stored.entries) {
+        final logId = migrationAdjustmentLogId(uid: uid, routeId: routeId);
+        if (existingIds.contains(logId) || tombstoneIds.contains(logId)) continue;
+        final local = await _queryProgress(txn, routeId, uid: uid);
+        final plan = planMigrationAdjustment(
+          uid: uid,
+          routeId: routeId,
+          storedKm: before.km,
+          facts: [
+            for (final log in logs)
+              if (log.routeId == routeId && !log.isAdjustment) _runFactOf(log),
+          ],
+          startedAt: local?.startedAt ?? before.startedAt ?? now,
+          storedCompletedAt: before.completedAt,
+          hasDemoData: hasDemoData,
+        );
+        final adjustment = plan.adjustment;
+        if (adjustment == null) continue;
+        final log = RunLog(
+          logId: adjustment.logId,
+          userId: uid,
+          routeId: routeId,
+          distanceKm: adjustment.distanceKm,
+          durationSeconds: 0,
+          caloriesBurned: 0,
+          recordedAt: adjustment.recordedAt,
+          updatedAt: now,
+          isAdjustment: true,
+          adjustmentCompletedAt: adjustment.completedAt,
+        );
+        await txn.insert('run_logs', log.toDbMap(pendingPush: true));
+        // 進捗の行が無ければ、同期の最後に作る(applyCloudRunLog と同じ理由)。
+        await _recomputeProgressIn(txn, routeId: routeId, now: now, uid: uid);
+        created.add(log);
+      }
+
+      await _setSettingIn(txn, _syncMigratedKey(uid), toSyncTimestamp(now));
+      return created;
+    });
   }
 
   /// ログイン中のユーザーの [routeId] の進捗を、記録から計算し直して保存する
@@ -528,22 +871,27 @@ class RouteRepository {
   /// 設定は今の値のまま残す。進捗がまだ無いときは、[createIfMissing] が true
   /// (記録の追加)なら作り、false(編集・削除)なら何もしない。
   ///
-  /// updated_at は [now] にする。同期の作り直し(次の PR)までは、今の同期が
-  /// updated_at の新しい方の進捗を採るため。
+  /// updated_at は、進捗の設定(目標の期日・週の回数・始めた日)を変えた
+  /// ときだけ進める(docs/sync-redesign.md の 2-4)。距離は記録から決まる
+  /// ので、同期では updated_at で比べない。新しく作るときだけ [now] にする。
+  ///
+  /// [uid] を省くと、ログイン中のユーザー。
   Future<({bool wasCompleted, RouteProgressSummary summary})> _recomputeProgressIn(
     DatabaseExecutor executor, {
     required String routeId,
     required DateTime now,
     bool createIfMissing = false,
+    String? uid,
   }) async {
-    final existing = await _queryProgress(executor, routeId);
-    final summary = await _computeProgressIn(executor, uid: userId, routeId: routeId);
+    final owner = uid ?? userId;
+    final existing = await _queryProgress(executor, routeId, uid: owner);
+    final summary = await _computeProgressIn(executor, uid: owner, routeId: routeId);
     final wasCompleted = existing?.isCompleted ?? false;
     if (existing == null && !createIfMissing) {
       return (wasCompleted: wasCompleted, summary: summary);
     }
     await _saveProgressIn(executor, UserRouteProgress(
-      userId: userId,
+      userId: owner,
       routeId: routeId,
       currentDistanceKm: summary.shownKm,
       targetEndDate: existing?.targetEndDate ?? now.add(const Duration(days: 90)),
@@ -552,7 +900,7 @@ class RouteRepository {
       startedAt: existing?.startedAt ?? now,
       completedAt: summary.completedAt,
       clearedCheckpoints: existing?.clearedCheckpoints ?? const [],
-      updatedAt: now,
+      updatedAt: existing?.updatedAt ?? now,
     ));
     return (wasCompleted: wasCompleted, summary: summary);
   }
@@ -936,6 +1284,53 @@ class RouteRepository {
       clearedCheckpoints: existing?.clearedCheckpoints ?? const [],
       updatedAt: DateTime.now(),
     ));
+  }
+}
+
+/// 同期で使う、端末の記録1件。
+class LocalSyncLog {
+  const LocalSyncLog({required this.log, required this.updatedAtRaw, required this.pendingPush});
+
+  final RunLog log;
+
+  /// DB に書いてあるとおりの updated_at(空なら時刻なし)。
+  final String updatedAtRaw;
+
+  /// まだクラウドへ送っていない。
+  final bool pendingPush;
+}
+
+/// 同期で使う、端末の削除の控え1件。
+class LocalTombstone {
+  const LocalTombstone({required this.logId, required this.deletedAtRaw, required this.pendingPush});
+
+  final String logId;
+  final String deletedAtRaw;
+  final bool pendingPush;
+}
+
+/// 移行(5章)で使う、国道1本の「これまでの進捗」。
+class _StoredProgress {
+  const _StoredProgress({this.km = 0, this.completedAt, this.startedAt});
+
+  final double km;
+  final DateTime? completedAt;
+  final DateTime? startedAt;
+
+  /// 端末の写しとクラウドの、大きい方の距離を採る。完走日は早い方、
+  /// 始めた日も早い方(どちらかにしか無ければ、ある方)。
+  _StoredProgress merge(_StoredProgress other) {
+    DateTime? earlier(DateTime? a, DateTime? b) {
+      if (a == null) return b;
+      if (b == null) return a;
+      return a.isBefore(b) ? a : b;
+    }
+
+    return _StoredProgress(
+      km: km > other.km ? km : other.km,
+      completedAt: earlier(completedAt, other.completedAt),
+      startedAt: earlier(startedAt, other.startedAt),
+    );
   }
 }
 

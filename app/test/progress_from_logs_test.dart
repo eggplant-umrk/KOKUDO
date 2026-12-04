@@ -132,48 +132,62 @@ void main() {
       expect((await repo.getProgress('1'))!.currentDistanceKm, closeTo(3, 1e-9));
     });
 
-    test('Firestore に送る形(toMap)は、これまでの7項目のまま', () async {
+    test('Firestore に送る形(toCloudMap)は、7項目に updated_at などを足したもの', () async {
       final repo = RouteRepository.instance;
       await repo.recordRun(routeId: '1', distanceKm: 3, durationSeconds: 900, caloriesBurned: 186);
       final log = (await repo.getRunLogs()).single;
 
       expect(log.updatedAt, isNotNull);
-      expect(log.toMap().keys, unorderedEquals([
+      final data = log.toCloudMap();
+      expect(data.keys, unorderedEquals([
         'log_id', 'user_id', 'route_id', 'distance_km', 'duration_seconds', 'calories_burned', 'recorded_at',
+        'updated_at', 'is_adjustment', 'adjustment_completed_at',
       ]));
+      expect((data['updated_at']! as String).endsWith('Z'), isTrue);
+      expect(data['is_adjustment'], isFalse);
     });
   });
 
-  group('同期の取り込み(upsertRunLog。同期の作り直しまでの形)', () {
-    test('端末に無い記録は、送信の印を付けずに取り込む(updated_at はクラウドのまま)', () async {
+  group('同期の取り込み(applyCloudRunLog)', () {
+    test('端末に無い記録は、送信の印を付けずに取り込み、進捗も計算し直す', () async {
       final repo = RouteRepository.instance;
       await repo.ensureSeeded();
-      await repo.upsertRunLog(RunLog(
+      final taken = await repo.applyCloudRunLog('test-uid', RunLog(
         logId: 'log_cloud',
         userId: 'test-uid',
         routeId: '1',
         distanceKm: 2,
         durationSeconds: 600,
         recordedAt: DateTime(2026, 9, 20),
-      ));
+      ).toCloudMap());
 
+      expect(taken, isTrue);
       final row = await _logRow('log_cloud');
       expect(row['pending_push'], 0);
-      expect(row['updated_at'], '');
+      expect(row['updated_at'], ''); // クラウドに updated_at が無い(古いアプリが書いた)
+      // 進捗の行は、同期の最後(クラウドの設定を取り込んだ後)に作る。
+      expect(await repo.getProgress('1'), isNull);
+      await repo.recomputeAllProgressOf('test-uid');
+      expect((await repo.getProgress('1'))!.currentDistanceKm, closeTo(2, 1e-9));
     });
 
-    test('端末にある記録は、中身だけ書き換え、updated_at と送信の印は端末のまま', () async {
+    test('端末の方が新しければ取り込まない。クラウドの方が新しければ取り込む', () async {
       final repo = RouteRepository.instance;
       final result = await repo.recordRun(routeId: '1', distanceKm: 3, durationSeconds: 900, caloriesBurned: 186);
-      final local = await _logRow(result.logId);
       final log = (await repo.getRunLogs()).single;
 
-      await repo.upsertRunLog(log.copyWith(distanceKm: 2.5));
+      // 古い(updated_at の無い)クラウドの記録では、端末の記録を上書きしない。
+      final old = log.toMap();
+      expect(await repo.applyCloudRunLog('test-uid', {...old, 'distance_km': 1.0}), isFalse);
+      expect((await _logRow(result.logId))['distance_km'], 3);
 
+      // 新しいクラウドの記録は取り込む。
+      final newer = log.copyWith(distanceKm: 2.5, updatedAt: DateTime.now().add(const Duration(minutes: 1)));
+      expect(await repo.applyCloudRunLog('test-uid', newer.toCloudMap()), isTrue);
       final row = await _logRow(result.logId);
       expect(row['distance_km'], 2.5);
-      expect(row['updated_at'], local['updated_at']);
-      expect(row['pending_push'], 1);
+      expect(row['pending_push'], 0);
+      expect((await repo.getProgress('1'))!.currentDistanceKm, closeTo(2.5, 1e-9));
     });
   });
 

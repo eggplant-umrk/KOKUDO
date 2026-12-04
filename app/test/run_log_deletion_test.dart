@@ -73,18 +73,22 @@ void main() {
     expect(await repo.pendingRunLogDeletions(), contains(log.logId));
   });
 
-  test('クラウドから消し終えた控えは片付けられる', () async {
+  test('クラウドへ送り終えた控えは、送信の印だけ外れて、控えそのものは残る', () async {
     final repo = RouteRepository.instance;
     await repo.ensureSeeded();
     final log = await _addLog(repo, 'log_delete_2');
 
     await repo.deleteRunLog(log);
-    await repo.clearRunLogDeletions([log.logId]);
+    await repo.markRunLogDeletionsPushed([log.logId]);
 
     expect(await repo.pendingRunLogDeletions(), isEmpty);
+    // 控えは片付けない(古いアプリなどが記録を書き戻しても、消えたままにするため)。
+    final tombstones = await repo.syncTombstonesOf('test-uid');
+    expect(tombstones.map((t) => t.logId), [log.logId]);
+    expect(tombstones.single.pendingPush, isFalse);
   });
 
-  test('片付けるのは渡したIDだけで、まだ消せていない分は残る', () async {
+  test('送信の印を外すのは渡したIDだけで、まだ送れていない分は残る', () async {
     final repo = RouteRepository.instance;
     await repo.ensureSeeded();
     final first = await _addLog(repo, 'log_delete_3');
@@ -92,7 +96,7 @@ void main() {
 
     await repo.deleteRunLog(first);
     await repo.deleteRunLog(second);
-    await repo.clearRunLogDeletions([first.logId]);
+    await repo.markRunLogDeletionsPushed([first.logId]);
 
     expect(await repo.pendingRunLogDeletions(), [second.logId]);
   });
@@ -122,9 +126,10 @@ void main() {
     await repo.deleteRunLog(log);
     expect(await repo.pendingRunLogDeletions(), contains(log.logId));
 
-    // 同期の pull が、クラウド側にまだ残っている同じ記録を取り込もうと
-    // した状況を再現する(削除の控えがある間はスキップされるはず)。
-    await repo.upsertRunLog(log);
+    // 同期が、クラウド側にまだ残っている同じ記録(updated_at の新しいもの
+    // でも)を取り込もうとした状況を再現する(削除の控えは常に勝つ)。
+    final cloudData = log.copyWith(updatedAt: DateTime.now().add(const Duration(days: 1))).toCloudMap();
+    expect(await repo.applyCloudRunLog('test-uid', cloudData), isFalse);
 
     final remaining = await repo.getRunLogs();
     expect(remaining.map((l) => l.logId), isNot(contains(log.logId)));

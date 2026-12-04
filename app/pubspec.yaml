@@ -71,6 +71,10 @@ dev_dependencies:
   # 接続せずにテストするためのモック。firebase_auth ^6.x に対応。
   firebase_auth_mocks: ^0.15.2
 
+  # 同期のテストで、Firestore を本物に繋がずに偽物のクラウドで動かすため
+  # (2台の端末が1つのクラウドを共有する場面を作る。docs/sync-redesign.md の6章)。
+  fake_cloud_firestore: ^4.4.0
+
   # 計測画面のテストで、位置情報の取得(geolocator)を偽物に差し替えるため。
   # アプリ本体は geolocator を通して使っており、版は geolocator に合わせる。
   geolocator_platform_interface: ^4.3.0
