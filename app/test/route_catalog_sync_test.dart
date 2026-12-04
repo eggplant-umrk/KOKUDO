@@ -12,6 +12,7 @@ import 'package:kokudo/data/auth_repository.dart';
 import 'package:kokudo/data/route_catalog.dart';
 import 'package:kokudo/data/route_repository.dart';
 import 'package:kokudo/models/national_route.dart';
+import 'package:kokudo/models/run_log.dart';
 import 'package:kokudo/models/user_route_progress.dart';
 
 /// DBに記録されたカタログの版。RouteRepository側の定数と同じ値。
@@ -34,6 +35,18 @@ Future<void> _putProgress(
     startedAt: now,
     completedAt: completed ? now : null,
     updatedAt: now,
+  ));
+}
+
+/// 走行記録を1件、進捗を動かさずに足す。
+Future<void> _addLog(RouteRepository repo, String logId, String routeId, double km, DateTime at) {
+  return repo.addRunLog(RunLog(
+    logId: logId,
+    userId: RouteRepository.currentUserId,
+    routeId: routeId,
+    distanceKm: km,
+    durationSeconds: 0,
+    recordedAt: at,
   ));
 }
 
@@ -86,41 +99,55 @@ void main() {
     expect(rows.single['value'], '${await RouteCatalog.version()}');
   });
 
-  test('入れ直しのとき、完走済みの進捗は新しい総距離に揃えられる', () async {
+  // 版5からは、入れ直しのときに進捗を記録の合計から計算し直す
+  // (docs/sync-redesign.md の 2-4)。保存してあった距離・完走は使わない。
+
+  test('入れ直しのとき、記録の合計が総距離以上なら、総距離で止めて完走にする', () async {
     final repo = RouteRepository.instance;
     await repo.ensureSeeded();
     final NationalRoute route = (await repo.getRoutes()).firstWhere((r) => r.routeId == '1');
 
-    // 総距離とかけ離れた値のまま「完走」にしておく。
-    await _putProgress(repo, route.routeId, distanceKm: 1, completed: true);
+    // 保存してある進捗は、総距離とかけ離れた値で「未完走」にしておく。
+    await _putProgress(repo, route.routeId, distanceKm: 1, completed: false);
+    await _addLog(repo, 'log_catalog_1', route.routeId, route.totalDistanceKm + 5, DateTime(2026, 9, 20));
     await _forceCatalogResync(repo);
 
     final progress = await repo.getProgress(route.routeId);
     expect(progress, isNotNull);
     expect(progress!.currentDistanceKm, closeTo(route.totalDistanceKm, 0.001));
+    expect(progress.isCompleted, isTrue);
+    expect(progress.completedAt, DateTime(2026, 9, 20));
   });
 
-  test('入れ直しのとき、未完走で総距離を超えている進捗は総距離まで下げられる', () async {
+  test('入れ直しのとき、記録の合計が総距離に届かなければ、未完走で記録の合計にする', () async {
     final repo = RouteRepository.instance;
     await repo.ensureSeeded();
     final route = (await repo.getRoutes()).firstWhere((r) => r.routeId == '1');
 
-    await _putProgress(repo, route.routeId, distanceKm: route.totalDistanceKm * 2, completed: false);
-    await _forceCatalogResync(repo);
-
-    final progress = await repo.getProgress(route.routeId);
-    expect(progress!.currentDistanceKm, closeTo(route.totalDistanceKm, 0.001));
-  });
-
-  test('入れ直しのとき、途中までの進捗はそのまま残る', () async {
-    final repo = RouteRepository.instance;
-    await repo.ensureSeeded();
-    final route = (await repo.getRoutes()).firstWhere((r) => r.routeId == '1');
-
-    await _putProgress(repo, route.routeId, distanceKm: 12.3, completed: false);
+    // 保存してある進捗は「完走」でも、記録が足りなければ未完走になる
+    // (路線データの総距離が延びたときと同じ)。
+    await _putProgress(repo, route.routeId, distanceKm: route.totalDistanceKm, completed: true);
+    await _addLog(repo, 'log_catalog_2', route.routeId, 12.3, DateTime(2026, 9, 20));
     await _forceCatalogResync(repo);
 
     final progress = await repo.getProgress(route.routeId);
     expect(progress!.currentDistanceKm, closeTo(12.3, 0.001));
+    expect(progress.isCompleted, isFalse);
+    expect(progress.completedAt, isNull);
+  });
+
+  test('入れ直しのとき、目標などの設定と updated_at は変えない', () async {
+    final repo = RouteRepository.instance;
+    await repo.ensureSeeded();
+    final route = (await repo.getRoutes()).firstWhere((r) => r.routeId == '1');
+
+    await _putProgress(repo, route.routeId, distanceKm: 99, completed: false);
+    await _addLog(repo, 'log_catalog_3', route.routeId, 12.3, DateTime(2026, 9, 20));
+    await _forceCatalogResync(repo);
+
+    final progress = await repo.getProgress(route.routeId);
+    expect(progress!.currentDistanceKm, closeTo(12.3, 0.001));
+    expect(progress.targetEndDate, DateTime(2026, 9, 24));
+    expect(progress.updatedAt, DateTime(2026, 9, 24));
   });
 }

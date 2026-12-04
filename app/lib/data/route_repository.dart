@@ -10,6 +10,8 @@ import '../utils/calories.dart';
 import 'app_database.dart';
 import 'auth_repository.dart';
 import 'route_catalog.dart';
+import 'sync/route_progress_calc.dart';
+import 'sync/sync_rules.dart';
 
 /// [AppDatabase]（端末内SQLite）を実データソースとして扱うリポジトリ。
 ///
@@ -205,33 +207,74 @@ class RouteRepository {
           batch.insert('route_checkpoints', checkpoint.toMap(), conflictAlgorithm: ConflictAlgorithm.replace);
         }
       }
-      // 完走済みは新しい総距離に、未完走は総距離を超えないように揃える。
-      batch.rawUpdate('''
-        UPDATE user_route_progress
-        SET current_distance_km = (
-          SELECT total_distance_km FROM national_routes n WHERE n.route_id = user_route_progress.route_id
-        )
-        WHERE is_completed = 1
-          AND route_id IN (SELECT route_id FROM national_routes)
-      ''');
-      batch.rawUpdate('''
-        UPDATE user_route_progress
-        SET current_distance_km = (
-          SELECT total_distance_km FROM national_routes n WHERE n.route_id = user_route_progress.route_id
-        )
-        WHERE is_completed = 0
-          AND current_distance_km > (
-            SELECT total_distance_km FROM national_routes n WHERE n.route_id = user_route_progress.route_id
-          )
-      ''');
       batch.insert(
         'app_settings',
         {'key': _routeCatalogVersionSettingKey, 'value': '$version'},
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
       await batch.commit(noResult: true);
+      // 総距離が変わったので、すべての進捗を記録から計算し直す
+      // (docs/sync-redesign.md の 2-4)。
+      await _recomputeAllProgressIn(txn);
     });
   }
+
+  /// 端末にあるすべての進捗(全ユーザー分)を、記録から計算し直す。
+  /// 路線データの版上げのときに使う。目標などの設定と updated_at は変えない。
+  Future<void> _recomputeAllProgressIn(DatabaseExecutor executor) async {
+    final rows = await executor.query('user_route_progress', columns: ['user_id', 'route_id']);
+    for (final row in rows) {
+      final uid = row['user_id'] as String;
+      final routeId = row['route_id'] as String;
+      final summary = await _computeProgressIn(executor, uid: uid, routeId: routeId);
+      await executor.update(
+        'user_route_progress',
+        {
+          'current_distance_km': summary.shownKm,
+          'is_completed': summary.isCompleted ? 1 : 0,
+          'completed_at': summary.completedAt?.toIso8601String(),
+        },
+        where: 'user_id = ? AND route_id = ?',
+        whereArgs: [uid, routeId],
+      );
+    }
+  }
+
+  /// [uid] の [routeId] の進捗を、端末にある記録から計算する
+  /// ([computeRouteProgress]。削除した記録は run_logs に無いので数えない)。
+  Future<RouteProgressSummary> _computeProgressIn(
+    DatabaseExecutor executor, {
+    required String uid,
+    required String routeId,
+  }) async {
+    final routeRows = await executor.query(
+      'national_routes',
+      columns: ['total_distance_km'],
+      where: 'route_id = ?',
+      whereArgs: [routeId],
+      limit: 1,
+    );
+    final totalKm = routeRows.isEmpty ? 0.0 : (routeRows.first['total_distance_km'] as num).toDouble();
+    final logRows = await executor.query(
+      'run_logs',
+      where: 'user_id = ? AND route_id = ?',
+      whereArgs: [uid, routeId],
+    );
+    return computeRouteProgress(
+      totalKm: totalKm,
+      facts: [
+        for (final row in logRows) _runFactOf(RunLog.fromMap(row)),
+      ],
+    );
+  }
+
+  static RunFact _runFactOf(RunLog log) => RunFact(
+        logId: log.logId,
+        distanceKm: log.distanceKm,
+        recordedAt: log.recordedAt,
+        isAdjustment: log.isAdjustment,
+        adjustmentCompletedAt: log.adjustmentCompletedAt,
+      );
 
   Future<List<NationalRoute>> getRoutes() async {
     await ensureSeeded();
@@ -329,9 +372,14 @@ class RouteRepository {
     );
   }
 
+  /// 走行記録をそのまま1件足す(進捗は動かさない)。テストで記録を用意する
+  /// ときなどに使う。updated_at が無ければ今にし、送信の印を付ける。
   Future<void> addRunLog(RunLog log) async {
     final db = await _db;
-    await db.insert('run_logs', log.toMap());
+    await db.insert(
+      'run_logs',
+      (log.updatedAt == null ? log.copyWith(updatedAt: DateTime.now()) : log).toDbMap(pendingPush: true),
+    );
   }
 
   /// Firestoreからのプル同期用: 同じlog_idが既に存在する場合は上書きする
@@ -358,11 +406,19 @@ class RouteRepository {
         limit: 1,
       );
       if (pendingDeletion.isNotEmpty) return;
-      await txn.insert(
+      // 同期の作り直し(次の PR)までは、これまでどおりクラウドの内容で
+      // 上書きする。端末にもうある記録は、記録の中身(これまでの7項目)だけを
+      // 書き換え、updated_at・送信の印・調整の印は端末の値のまま残す。
+      final updated = await txn.update(
         'run_logs',
         log.toMap(),
-        conflictAlgorithm: ConflictAlgorithm.replace,
+        where: 'log_id = ?',
+        whereArgs: [log.logId],
       );
+      if (updated > 0) return;
+      // 端末に無い記録は、クラウドの updated_at(無ければ空=最も古い)のまま
+      // 取り込む。クラウドから来たものなので、送信の印は付けない。
+      await txn.insert('run_logs', log.toDbMap(pendingPush: false));
     });
   }
 
@@ -373,55 +429,50 @@ class RouteRepository {
     return rows.map(RunLog.fromMap).toList();
   }
 
-  /// 既存の走行記録の距離・時間を更新する。差分距離を進捗(currentDistanceKm)に
-  /// 加算し、完走状態を再評価する。
+  /// 既存の走行記録の距離・時間を更新し、その国道の進捗を記録から計算し直す。
+  /// 記録には updated_at(今)と送信の印を付ける。
   Future<void> updateRunLog({
     required RunLog oldLog,
     required double distanceKm,
     required int durationSeconds,
     required double caloriesBurned,
   }) async {
-    // getRoute は内部でシード(DBへの書き込み)を行いうるので、
-    // トランザクションに入る前に読んでおく。
-    final route = await getRoute(oldLog.routeId);
+    // ensureSeeded は DB へ書き込みうるので、トランザクションに入る前に済ませる。
+    await ensureSeeded();
     final db = await _db;
-    final updatedLog = RunLog(
-      logId: oldLog.logId,
-      userId: oldLog.userId,
-      routeId: oldLog.routeId,
-      distanceKm: distanceKm,
-      durationSeconds: durationSeconds,
-      caloriesBurned: caloriesBurned,
-      recordedAt: oldLog.recordedAt,
-    );
-    // 記録の更新と、進捗(距離と完走の判定)の直しを、1つのトランザクションで
-    // 行う。途中で失敗したときに、記録だけ変わって進捗がずれたままになら
-    // ないようにするため。
+    final now = DateTime.now();
+    // 記録の更新と、進捗(距離と完走の判定)の計算し直しを、1つの
+    // トランザクションで行う。途中で失敗したときに、記録だけ変わって進捗が
+    // ずれたままにならないようにするため。
     await db.transaction((txn) async {
       final updated = await txn.update(
         'run_logs',
-        updatedLog.toMap(),
+        {
+          'distance_km': distanceKm,
+          'duration_seconds': durationSeconds,
+          'calories_burned': caloriesBurned,
+          'updated_at': toSyncTimestamp(now),
+          'pending_push': 1,
+        },
         where: 'log_id = ?',
         whereArgs: [oldLog.logId],
       );
       // 記録がもう無い(別の操作で消えていた、など)なら、進捗も動かさない。
       if (updated == 0) return;
-      final deltaKm = distanceKm - oldLog.distanceKm;
-      if (deltaKm != 0) {
-        await _adjustProgressIn(txn, route: route, routeId: oldLog.routeId, deltaKm: deltaKm);
-      }
+      await _recomputeProgressIn(txn, routeId: oldLog.routeId, now: now);
     });
   }
 
-  /// 走行記録を削除する。対象路線の進捗からもその分の距離を差し引く。
+  /// 走行記録を削除し、その国道の進捗を記録から計算し直す。
   ///
-  /// 「消した」という控えを deleted_run_logs に残す。これが無いと、次の
-  /// 同期の pull でクラウドに残っている同じ記録がローカルへ戻ってくる。
+  /// 「消した」という控えを deleted_run_logs に残す(消した時刻と送信の印を
+  /// 付ける)。これが無いと、次の同期の pull でクラウドに残っている同じ記録が
+  /// ローカルへ戻ってくる。
   Future<void> deleteRunLog(RunLog log) async {
-    // getRoute はトランザクションの外で読む(updateRunLog と同じ理由)。
-    final route = await getRoute(log.routeId);
+    await ensureSeeded();
     final db = await _db;
-    // 記録の削除・削除の控え・進捗の直しを、1つのトランザクションで行う。
+    final now = DateTime.now();
+    // 記録の削除・削除の控え・進捗の計算し直しを、1つのトランザクションで行う。
     await db.transaction((txn) async {
       // 消した行数で「もう消えている記録か」を判定する(0 ならもう無い)。
       final deleted = await txn.delete('run_logs', where: 'log_id = ?', whereArgs: [log.logId]);
@@ -433,14 +484,14 @@ class RouteRepository {
         {
           'log_id': log.logId,
           'user_id': currentUserId,
-          'deleted_at': DateTime.now().toIso8601String(),
+          'deleted_at': toSyncTimestamp(now),
+          'pending_push': 1,
         },
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
-      // 進捗は、実際に消したときだけ減らす。もう消えていた(同じ記録を二回
-      // 消そうとした、など)なら、進捗を二回減らさない。
+      // 進捗は、実際に消したときだけ計算し直す(もう消えていたなら何も変わらない)。
       if (deleted == 0) return;
-      await _adjustProgressIn(txn, route: route, routeId: log.routeId, deltaKm: -log.distanceKm);
+      await _recomputeProgressIn(txn, routeId: log.routeId, now: now);
     });
   }
 
@@ -469,49 +520,54 @@ class RouteRepository {
     await db.delete('deleted_run_logs', where: 'log_id IN ($placeholders)', whereArgs: ids);
   }
 
-  /// [routeId]の進捗(currentDistanceKm)に[deltaKm]を加算し、完走判定を
-  /// 再評価する。編集・削除どちらも記録の増減として扱えるよう共通化したもの。
+  /// ログイン中のユーザーの [routeId] の進捗を、記録から計算し直して保存する
+  /// (docs/sync-redesign.md の 2-4)。記録の追加・編集・削除・引き継ぎと同じ
+  /// トランザクションで呼ぶため、[DatabaseExecutor] を受け取る。
   ///
-  /// 記録の更新・削除と同じトランザクションで呼ぶため、[DatabaseExecutor] を
-  /// 受け取る。[route] は呼び出し側でトランザクションの外で読んでおく。
+  /// 距離・完走・完走日は記録から決まる([computeRouteProgress])。目標などの
+  /// 設定は今の値のまま残す。進捗がまだ無いときは、[createIfMissing] が true
+  /// (記録の追加)なら作り、false(編集・削除)なら何もしない。
   ///
-  /// 加算した結果が総距離に届かなくなったら、未完走に戻す(完走日も消す)。
-  /// 注意: 完走した時点で進捗は総距離で止めているので、記録の合計が総距離を
-  /// 超えていた場合でも、減らした分だけ総距離を下回って未完走に戻る
-  /// (レビューで既知の制限。進捗を記録の合計から計算し直す作業で直す)。
-  Future<void> _adjustProgressIn(
+  /// updated_at は [now] にする。同期の作り直し(次の PR)までは、今の同期が
+  /// updated_at の新しい方の進捗を採るため。
+  Future<({bool wasCompleted, RouteProgressSummary summary})> _recomputeProgressIn(
     DatabaseExecutor executor, {
-    required NationalRoute? route,
     required String routeId,
-    required double deltaKm,
+    required DateTime now,
+    bool createIfMissing = false,
   }) async {
     final existing = await _queryProgress(executor, routeId);
-    if (existing == null) return;
-
-    final rawDistance = existing.currentDistanceKm + deltaKm;
-    final newDistance = rawDistance < 0 ? 0.0 : rawDistance;
-    final totalKm = route?.totalDistanceKm ?? 0;
-    final isCompleted = totalKm > 0 && newDistance >= totalKm;
-
+    final summary = await _computeProgressIn(executor, uid: userId, routeId: routeId);
+    final wasCompleted = existing?.isCompleted ?? false;
+    if (existing == null && !createIfMissing) {
+      return (wasCompleted: wasCompleted, summary: summary);
+    }
     await _saveProgressIn(executor, UserRouteProgress(
-      userId: existing.userId,
-      routeId: existing.routeId,
-      currentDistanceKm: isCompleted ? totalKm : newDistance,
-      targetEndDate: existing.targetEndDate,
-      runsPerWeekGoal: existing.runsPerWeekGoal,
-      isCompleted: isCompleted,
-      startedAt: existing.startedAt,
-      completedAt: isCompleted ? (existing.completedAt ?? DateTime.now()) : null,
-      clearedCheckpoints: existing.clearedCheckpoints,
-      updatedAt: DateTime.now(),
+      userId: userId,
+      routeId: routeId,
+      currentDistanceKm: summary.shownKm,
+      targetEndDate: existing?.targetEndDate ?? now.add(const Duration(days: 90)),
+      runsPerWeekGoal: existing?.runsPerWeekGoal,
+      isCompleted: summary.isCompleted,
+      startedAt: existing?.startedAt ?? now,
+      completedAt: summary.completedAt,
+      clearedCheckpoints: existing?.clearedCheckpoints ?? const [],
+      updatedAt: now,
     ));
+    return (wasCompleted: wasCompleted, summary: summary);
+  }
+
+  /// 今日・今月の距離、連続日数に数える記録(移行時の調整の記録を除く)。
+  Future<List<RunLog>> _realRunLogs() async {
+    return realRunsOnly(await getRunLogs(), (log) => log.isAdjustment);
   }
 
   /// 今日を含む連続記録日数(ストリーク)を返す。
   /// 今日まだ走っていなくても、前日まで連続していれば継続中として扱う
   /// (「今日中に走ればストリークを維持できる」という一般的な挙動)。
+  /// 移行時の調整の記録は数えない。
   Future<int> currentStreakDays() async {
-    final logs = await getRunLogs();
+    final logs = await _realRunLogs();
     if (logs.isEmpty) return 0;
 
     final ranDays = logs
@@ -658,8 +714,9 @@ class RouteRepository {
     return ratio < 1 ? ratio : 1;
   }
 
+  /// 今日走った距離(移行時の調整の記録は数えない)。
   Future<double> todayTotalDistanceKm() async {
-    final logs = await getRunLogs();
+    final logs = await _realRunLogs();
     final now = DateTime.now();
     final startOfToday = DateTime(now.year, now.month, now.day);
     return logs
@@ -667,17 +724,17 @@ class RouteRepository {
         .fold<double>(0.0, (sum, l) => sum + l.distanceKm);
   }
 
+  /// 今月走った距離(移行時の調整の記録は数えない)。
   Future<double> monthTotalDistanceKm() async {
-    final logs = await getRunLogs();
+    final logs = await _realRunLogs();
     final now = DateTime.now();
     return logs
         .where((l) => l.recordedAt.year == now.year && l.recordedAt.month == now.month)
         .fold<double>(0.0, (sum, l) => sum + l.distanceKm);
   }
 
-  /// ランニング計測画面の終了時に呼ぶ: RunLogを保存し、対象路線の進捗
-  /// （currentDistanceKm）に加算する。合計が路線の総距離に達した場合は
-  /// isCompleted / completedAt を更新する。
+  /// ランニング計測画面の終了時に呼ぶ: RunLogを保存し、対象路線の進捗を
+  /// 記録から計算し直す(記録の合計が総距離に届いたら完走)。
   ///
   /// 戻り値: 新たに完走したかどうかと、完走時に総距離を超えて余った距離を含む [RunRecordResult]。
   ///
@@ -695,14 +752,12 @@ class RouteRepository {
     DateTime? recordedAt,
     bool clearRunDraft = false,
   }) async {
-    // getRoute は内部でシード(DBへの書き込み)を行いうるので、
-    // トランザクションに入る前に読んでおく。
-    final route = await getRoute(routeId);
+    // ensureSeeded は DB へ書き込みうるので、トランザクションに入る前に済ませる。
+    await ensureSeeded();
     final db = await _db;
     return db.transaction((txn) async {
       final result = await _recordRunIn(
         txn,
-        route: route,
         routeId: routeId,
         distanceKm: distanceKm,
         durationSeconds: durationSeconds,
@@ -743,7 +798,6 @@ class RouteRepository {
       }
       final result = await _recordRunIn(
         txn,
-        route: route,
         routeId: draft.routeId,
         distanceKm: draft.distanceKm,
         durationSeconds: draft.durationSeconds,
@@ -755,13 +809,13 @@ class RouteRepository {
     });
   }
 
-  /// [recordRun] の本体。走行記録の追加と進捗の更新を、渡された
+  /// [recordRun] の本体。走行記録の追加と進捗の計算し直しを、渡された
   /// [executor](トランザクション)の中で行う。[carryOverRemainingDistance] から
   /// 元の記録の分割と同じトランザクションで呼ぶために切り出している。
-  /// [route] は呼び出し側でトランザクションの外で読んでおく。
+  ///
+  /// 記録には updated_at(今)と送信の印を付ける。
   Future<RunRecordResult> _recordRunIn(
     DatabaseExecutor executor, {
-    required NationalRoute? route,
     required String routeId,
     required double distanceKm,
     required int durationSeconds,
@@ -780,30 +834,15 @@ class RouteRepository {
         durationSeconds: durationSeconds,
         caloriesBurned: caloriesBurned.toDouble(),
         recordedAt: recordedAt ?? now,
-      ).toMap(),
+        updatedAt: now,
+      ).toDbMap(pendingPush: true),
     );
 
-    final existing = await _queryProgress(executor, routeId);
-    final wasCompleted = existing?.isCompleted ?? false;
-    final newDistance = (existing?.currentDistanceKm ?? 0) + distanceKm;
-    final isCompleted = route != null && newDistance >= route.totalDistanceKm;
-    final justCompleted = isCompleted && !wasCompleted;
-    final overflowKm = (justCompleted && newDistance > route.totalDistanceKm)
-        ? newDistance - route.totalDistanceKm
-        : 0.0;
-
-    await _saveProgressIn(executor, UserRouteProgress(
-      userId: userId,
-      routeId: routeId,
-      currentDistanceKm: isCompleted ? route.totalDistanceKm : newDistance,
-      targetEndDate: existing?.targetEndDate ?? now.add(const Duration(days: 90)),
-      runsPerWeekGoal: existing?.runsPerWeekGoal,
-      isCompleted: isCompleted,
-      startedAt: existing?.startedAt ?? now,
-      completedAt: isCompleted ? now : existing?.completedAt,
-      clearedCheckpoints: existing?.clearedCheckpoints ?? const [],
-      updatedAt: now,
-    ));
+    final (:wasCompleted, :summary) =
+        await _recomputeProgressIn(executor, routeId: routeId, now: now, createIfMissing: true);
+    final justCompleted = summary.isCompleted && !wasCompleted;
+    // 表示する距離は総距離で止めてあるので、その差が余った距離。
+    final overflowKm = justCompleted ? summary.runKm - summary.shownKm : 0.0;
 
     return RunRecordResult(
       justCompleted: justCompleted,
@@ -829,11 +868,11 @@ class RouteRepository {
     required String targetRouteId,
     required double remainingKm,
   }) async {
-    // getRoute / ensureSeeded は DB へ書き込みうるので、トランザクションの外で済ませる
+    // ensureSeeded は DB へ書き込みうるので、トランザクションの外で済ませる
     // (トランザクションの中から外側の DB を使うと、sqflite では待ち合わせで止まる)。
     await ensureSeeded();
-    final targetRoute = await getRoute(targetRouteId);
     final db = await _db;
+    final now = DateTime.now();
 
     return db.transaction((txn) async {
       final rows = await txn.query('run_logs', where: 'log_id = ?', whereArgs: [sourceLogId], limit: 1);
@@ -858,15 +897,18 @@ class RouteRepository {
           'distance_km': usedKm,
           'duration_seconds': usedDuration,
           'calories_burned': usedCalories,
+          'updated_at': toSyncTimestamp(now),
+          'pending_push': 1,
         },
         where: 'log_id = ?',
         whereArgs: [sourceLogId],
       );
+      // 元の国道の進捗も計算し直す(分けた後も、記録の合計はちょうど総距離)。
+      await _recomputeProgressIn(txn, routeId: sourceLog.routeId, now: now);
 
       await _setActiveRouteIn(txn, targetRouteId);
       return _recordRunIn(
         txn,
-        route: targetRoute,
         routeId: targetRouteId,
         distanceKm: remainingKm,
         durationSeconds: carryDuration,
