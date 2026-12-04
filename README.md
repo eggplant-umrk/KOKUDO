@@ -1,55 +1,95 @@
 # KOKUDO
 
-走った実際の距離（ランニング・ウォーキング）を全国の一般国道にマッピングし、バーチャルに走破していく記録アプリ。
+走った距離を全国の国道に重ねて、国道を1本ずつ走り切っていく、ランニング・ウォーキングの記録アプリです。
 
-キャラクターと一緒に走り、設定した目標期日までに国道を完走して、日本地図を光で塗りつぶす。
+- Google Play：https://play.google.com/store/apps/details?id=com.zerotomedapp.KOKUDO
+- 紹介ページ（ポートフォリオ）：https://eggplant-portfolio-rho.vercel.app/kokudo
 
-100Program 第10期（2026夏期）参加プロジェクト。3人チーム開発。
+<img src="app/assets/icon/app_icon.png" alt="KOKUDO のアイコン" width="120">
 
-## 技術スタック
+## 困りごと
 
-- **フロントエンド**: Flutter / Dart
-- **地図描画**: MapLibre GL (`maplibre_gl`)
-- **GPS / 距離計測**: `geolocator` / `health`
-- **ローカルDB**: SQLite (`sqflite`)（国道のGeoJSONと走行ログを端末内に保持）
-- **バックエンド・認証**: Firebase (Authentication, Firestore)
-- **インフラ管理**: Terraform（GCP / Firebase構成）
+ランニングは三日坊主になりやすいです。走った距離が数字で増えるだけだと、どこまで来たのかが見えにくく、続けるきっかけになりません。
 
-## 画面構成
+KOKUDO は「見えないと続かない」という考えから、走った距離が日本地図の上で進んでいく形にしました。
 
-1. **ホーム画面**: キャラクターのランニングアニメーション、設定期日からの逆算完走ナビ、走破プログレスバー
-2. **ランニング計測画面**: 走行距離・経過時間の巨大数値表示、ペース・カロリー、チェックポイントまでの距離表示
-3. **走破・地図コレクション画面**: 全国国道のインタラクティブ地図（未走破=グレー、挑戦中=ネオンブルー、完走=ゴールド）、実績サマリー
+## できること
 
-## 初期収録データ（MVPスコープ）
+- **走った距離を、国道の進み具合にする**：GPS で測った距離を、挑戦中の国道の距離に足していきます。全国 459 路線から、挑戦する国道を選べます。
+- **期日から逆算する**：目標の期日を決めると、1日あたりに必要な距離をホームの画面で示します。
+- **地図で走破状況を見る**：未走破・挑戦中・完走を色で分けて、日本地図に表示します。
+- **ラン履歴を残す**：走った記録をカレンダーの形で見られます。トレッドミルなどで走った分は、距離を手で入れられます。記録は、あとから直すことも消すこともできます。
+- **画面を消しても測り続ける**：計測中は通知を出して動き続けるので、スマホをしまったままで走れます。
+- **完走を画像でシェアする**：国道を走り切ると、完走の記録を画像にして共有できます。
+- **ログインして同期する**：Google でログインすると、進捗と走行記録をクラウドに同期します。アカウントは、設定からいつでも削除できます。
 
-全459路線のデータ構造を持たせつつ、以下6路線を先行アクティブ化する。
+## 画面
 
-| 路線 | 距離 | 想定難易度 |
-| --- | --- | --- |
-| 国道174号（兵庫） | 約187m | チュートリアル |
-| 国道130号（東京） | 約0.5km | — |
-| 国道134号（神奈川・湘南） | 約61km | 初級 |
-| 国道292号（群馬〜新潟・渋峠） | 約118km | 中級 |
-| 国道1号（東京〜大阪） | 実延長約565km | 上級 |
-| 国道4号（東京〜青森） | 実延長約743km | 年間チャレンジ |
+Android 版を Google Play で公開しています。画面の写真は、[Google Play のページ](https://play.google.com/store/apps/details?id=com.zerotomedapp.KOKUDO)で見られます。
 
-## データモデル
+| 画面 | 中身 | ファイル（`app/lib/screens/`） |
+|---|---|---|
+| ホーム | キャラクター、期日からの逆算、進み具合 | `home_screen.dart` |
+| 計測 | 距離・時間・ペース | `running_screen.dart` |
+| 地図 | 全国の国道の走破状況 | `map_collection_screen.dart`、`map_fullscreen_screen.dart` |
+| ラン履歴 | カレンダーと記録の一覧 | `run_history_screen.dart` |
+| 路線の変更 | 挑戦する国道の切り替え | `change_route_screen.dart` |
+| 完走のシェア | シェア用の画像 | `share_completion_screen.dart` |
 
-- **NationalRoute**（国道マスター）: `route_id`, `route_number`, `name`, `start_point`, `end_point`, `total_distance_km`, `geojson_path`, `checkpoints`
-- **UserRouteProgress**（進捗・目標）: `user_id`, `route_id`, `current_distance_km`, `target_end_date`, `runs_per_week_goal`, `is_completed`, `started_at`, `completed_at`, `cleared_checkpoints`
-- **RunLog**（走行履歴）: `log_id`, `user_id`, `route_id`, `distance_km`, `duration_seconds`, `calories_burned`, `recorded_at`
+デモ動画は [`docs/pitch/KOKUDO_demo.mp4`](docs/pitch/KOKUDO_demo.mp4) にあります。
 
-雛形は `app/lib/models/` と `app/lib/data/app_database.dart` を参照。
+## しくみ
 
-## ディレクトリ構成
+![構成図](docs/portfolio/architecture.png)
+
+HTML の版：[architecture.html](docs/portfolio/architecture.html)
+
+### 記録と同期
+
+- 走行記録と進捗は、端末の中の SQLite（`sqflite`）に保存します。
+- Google でログインすると、進捗と走行記録を Cloud Firestore に同期します。
+- 同期の考え方は [`docs/sync-redesign.md`](docs/sync-redesign.md) に、Firestore のセキュリティルールは [`app/firestore.rules`](app/firestore.rules) にあります。
+
+### 位置情報の扱い
+
+- 位置情報は、計測中にだけ取ります。計測を始めるときに、利用の許可を求めます。
+- 位置情報は、端末の中で走行距離を計算するためにだけ使います。緯度・経度や走った経路は、端末にも保存せず、外にも送りません。
+- くわしくは [`docs/privacy-policy.md`](docs/privacy-policy.md) にあります。
+
+### 地図と国道のデータ
+
+- 地図は MapLibre GL（`maplibre_gl`）で描き、国土地理院のベクトルタイルを表示します。地図を表示するときに、国土地理院のサーバーへ通信します。
+- 国道の形は、GeoJSON としてアプリに同梱しています（`app/assets/routes/`）。路線の一覧は `national_routes.json` で、459 路線あります。
+- 路線の線は OpenStreetMap のデータをもとにしています。
+
+### 配布
+
+- Android 版は、署名したビルドを Google Play に登録して公開しています。
+- iOS 版はまだ公開していません。
+- 版ごとの変更は [`CHANGELOG.md`](CHANGELOG.md) に書いています。
+
+## テスト
 
 ```
-KOKUDO/
-├── app/    # Flutterアプリ本体（flutter create で生成）
-├── docs/   # 設計資料・議事メモ
-└── README.md
+cd app
+flutter analyze
+flutter test
 ```
+
+テストは `app/test/` に 24 ファイルあります。GitHub Actions（`.github/workflows/flutter-ci.yml`）が、main への Pull Request と push のたびに、解析とテストを実行します。
+
+## 技術
+
+- アプリ：Flutter（Dart）
+- 計測：`geolocator`、`permission_handler`
+- 地図：MapLibre GL（`maplibre_gl`）、国土地理院ベクトルタイル
+- 端末のデータ：SQLite（`sqflite`）
+- 認証：Firebase Authentication（Google でログイン。Apple でのログインは iOS 版のためのもの）
+- クラウドのデータ：Cloud Firestore
+- CI：GitHub Actions
+- 配布：Google Play
+- デモ動画：Remotion（`demo-video/`）
+- 発表資料：pptxgenjs（`docs/pitch/`）
 
 ## 開発の始め方
 
@@ -59,6 +99,22 @@ flutter pub get
 flutter run
 ```
 
-## 運用ルール
+```
+KOKUDO/
+├── app/         # Flutter のアプリ本体
+├── demo-video/  # デモ動画（Remotion）
+├── docs/        # 設計の資料、発表資料、プライバシーポリシー、構成図
+└── README.md
+```
 
-Git / GitHub の運用ルールは [`docs/GitHub運用ルール.md`](docs/GitHub運用ルール.md) を参照してください。
+Git と GitHub の運用ルールは [`docs/GitHub運用ルール.md`](docs/GitHub運用ルール.md) にあります。
+
+## チーム
+
+100Program 第10期（2026夏期）の参加プロジェクトです。3人のチームで開発しました。
+
+## 図のロゴと、地図の出どころ
+
+- 構成図は [stack-diagram](https://github.com/caru-ini/stack-diagram)（MIT）のテンプレートで作りました。
+- ロゴの出どころ：svgl（Flutter・Firebase・SQLite・Google Play・Android）、devicon（GitHub Actions）、Lucide（ほかの絵）、stack-diagram の generic（利用者）。ロゴは各社の商標です。
+- 地図：国土地理院ベクトルタイル ／ 路線：© OpenStreetMap contributors
